@@ -61,6 +61,13 @@ The frame is one for every language, and each language is a feature:
   holds its escapes, and `css::unescape` or `css::value` says what
   `@\69mport` and `\75 rl(` spell. The one address two engines end at
   different places sets `Lexed::split`.
+- **Python** (feature `py`): `py::lex`, following CPython's tokenizer.
+  Strings of one quote and of three with every prefix; f-strings (and
+  3.14's t-strings) lexed through their replacement fields as 3.12 reads
+  them, nested quotes, format specifications and nested f-strings
+  included, so the code there is code; numbers by their grammar
+  (`1if x else 2`). `py::coding` is the encoding a file declares, for
+  the files whose bytes are not their text.
 
 Input is bytes: a `&str`, or what was read of a file that may not be
 UTF-8. Every delimiter is ASCII, so in UTF-8 text a token starts and
@@ -115,6 +122,18 @@ let first = lexed.tokens[0];
 assert_eq!(css::value(first.kind, first.of(src.as_bytes())).as_deref(), Some(&b"@import"[..]));
 ```
 
+```rust
+use minilex::Kind;
+use minilex::py;
+
+// the code in an f-string is code, whatever quotes it holds
+let src = "f'{eval(d['k'])!r:>{w}}'";
+let names: Vec<&str> =
+    py::lex(src).tokens.iter().filter(|t| t.kind == Kind::Ident).map(|t| t.text(src)).collect();
+assert_eq!(names, ["eval", "d", "r", "w"]);
+assert_eq!(py::coding(b"# -*- coding: utf-7 -*-\n"), Some(&b"utf-7"[..]));
+```
+
 ## What a lexer here is not
 
 - Not a parser: there are no statements, no expressions and no tree.
@@ -127,6 +146,9 @@ assert_eq!(css::value(first.kind, first.of(src.as_bytes())).as_deref(), Some(&b"
   parser's on every file it was compared on, and where it has to guess
   it guesses the way that hides nothing (see the `js` module's docs).
   JSX and TypeScript's types are read as the JavaScript they nearly are.
+- Not a decoder. Python reads a file through the codec it declares and
+  normalises its names; a lexer reads the bytes. `py::coding` says when
+  that matters.
 
 ## Installation
 
@@ -134,7 +156,7 @@ assert_eq!(css::value(first.kind, first.of(src.as_bytes())).as_deref(), Some(&b"
 [dependencies.minilex]
 git = "https://github.com/Ukko-Ylijumala/minilex-rs"
 version = "0.1.2"
-features = ["php", "js", "css"]
+features = ["php", "js", "css", "py"]
 ```
 
 | Feature | Gives | Depends on |
@@ -143,6 +165,7 @@ features = ["php", "js", "css"]
 | `php` | `php::lex`, `lex_as`, `Tags`, `has_script_tag`, `braced_code_end`; `php::strings`, `words`, `serialize`, `path` | |
 | `js` | `js::lex`, `lex_as`, `Goal` | |
 | `css` | `css::lex`, `value`, `unescape` | |
+| `py` | `py::lex`, `coding` | |
 
 ## Version History
 

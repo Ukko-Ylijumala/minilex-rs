@@ -35,6 +35,8 @@ pub enum Lang {
     Js,
     #[strum(serialize = "CSS")]
     Css,
+    #[strum(serialize = "Python")]
+    Py,
     Perl,
     /// Nothing that is read here.
     #[default]
@@ -59,6 +61,9 @@ enum Ext {
     Mjs,
     Cjs,
     Css,
+    Py,
+    Pyw,
+    Pyi,
     Pl,
     Pm,
 }
@@ -74,6 +79,7 @@ impl Lang {
         match ext.and_then(|e| Ext::from_str(e).ok()) {
             Some(Ext::Js | Ext::Mjs | Ext::Cjs) => Lang::Js,
             Some(Ext::Css) => Lang::Css,
+            Some(Ext::Py | Ext::Pyw | Ext::Pyi) => Lang::Py,
             Some(Ext::Pl | Ext::Pm) => Lang::Perl,
             Some(_) => Lang::Php,
             None => Lang::Plain,
@@ -92,6 +98,8 @@ impl Lang {
             Lang::Js => Some(crate::js::lex(text)),
             #[cfg(feature = "css")]
             Lang::Css => Some(crate::css::lex(text)),
+            #[cfg(feature = "py")]
+            Lang::Py => Some(crate::py::lex(text)),
             _ => {
                 let _ = text;
                 None

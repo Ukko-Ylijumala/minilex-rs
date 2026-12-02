@@ -7,7 +7,7 @@ readme = "README.md"
 repository = "https://github.com/Ukko-Ylijumala/minilex-rs"
 license = "MIT OR Apache-2.0"
 categories = ["parser-implementations", "text-processing"]
-keywords = ["lexer", "tokenizer", "php", "javascript"]
+keywords = ["lexer", "tokenizer", "php", "javascript", "python"]
 publish = false
 edition = "2024"
 # let chains
@@ -23,6 +23,8 @@ php = []
 js = []
 # `css`: the lexer of CSS, and what its names and strings spell
 css = []
+# `py`: the lexer of Python, and the encoding a source file declares
+py = []
 
 [dependencies]
 memchr = "2"

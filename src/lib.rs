@@ -33,6 +33,8 @@ by default:
 - `css`: CSS by the tokenizer of its syntax, with the unquoted address
   of a `url(...)` as the one token it is, and names read through their
   escapes.
+- `py`: Python, with f-strings lexed through their replacement fields
+  and format specifications, and the encoding a source file declares.
 
 Input is bytes: a `&str`, or what was read of a file that may not be
 UTF-8. Every delimiter is ASCII, so in UTF-8 text a token starts and
@@ -41,14 +43,14 @@ ends between characters.
 
 // with no language built in, nothing calls what the lexers share
 #![cfg_attr(
-    not(any(feature = "php", feature = "js", feature = "css")),
+    not(any(feature = "php", feature = "js", feature = "css", feature = "py")),
     allow(dead_code)
 )]
 
 mod lang;
 // each language uses some of what they share, and not every build has them all
 #[cfg_attr(
-    not(all(feature = "php", feature = "js", feature = "css")),
+    not(all(feature = "php", feature = "js", feature = "css", feature = "py")),
     allow(dead_code)
 )]
 mod scan;
@@ -61,6 +63,8 @@ pub mod css;
 pub mod js;
 #[cfg(feature = "php")]
 pub mod php;
+#[cfg(feature = "py")]
+pub mod py;
 
 pub use lang::Lang;
 pub use token::{Kind, Lexed, Span, Token};

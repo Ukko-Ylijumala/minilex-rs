@@ -48,16 +48,19 @@ pub enum Kind {
     /// them, and with the `@` or `#` CSS writes in front of some.
     Ident,
     Number,
-    /// `'...'`, quotes included.
+    /// `'...'`, quotes included, and Python's prefix (`r'...'`) and
+    /// tripled quotes with them.
     SingleQuoted,
-    /// `"..."`, quotes included.
+    /// `"..."`, likewise.
     DoubleQuoted,
     /// PHP's `` `...` ``: a shell command spelled as syntax, and so no
     /// string to anything that asks what a text runs.
     Backtick,
     /// A piece of a JavaScript template literal: from its backtick or the
     /// `}` that ends an interpolation, to the `${` that opens the next
-    /// one or the closing backtick.
+    /// one or the closing backtick. Of a Python f-string likewise, from
+    /// its prefix or a `}` to a `{` or the closing quote, a format
+    /// specification included.
     Template,
     /// `<<<ID` to its closing `ID`: a string that interpolates.
     Heredoc,
@@ -118,9 +121,10 @@ pub struct Lexed {
     /// The text has a second reading that differs from this one: PHP's on
     /// a host where the doubtful openers open nothing (`php::Tags`),
     /// JavaScript's as a module, where the HTML-like comments are code
-    /// (`js::Goal`). In CSS it marks the one shape that two engines
-    /// read differently; there the flag is all there is, and the
-    /// module's docs say which reading was made.
+    /// (`js::Goal`). In CSS and Python it marks the one shape each has
+    /// that two engines or two versions read differently; there the
+    /// flag is all there is, and the module's docs say which reading
+    /// was made.
     pub split: bool,
 }
 
