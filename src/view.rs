@@ -5,10 +5,14 @@ The code view: a text with its comments taken out, and the way back to
 where each byte of it stands in the text. See [`CodeView`].
 */
 
+use std::ops::Range;
+
 use crate::token::{Kind, Lexed, Span};
 
 /**
-The comment-free text of a [`Lexed`], from [`Lexed::code_view`].
+The comment-free text of a [`Lexed`], from [`Lexed::code_view`] for a
+`&str` (the view is a `String`) or [`Lexed::code_view_bytes`] for the
+bytes of a file that may not be UTF-8 (the view is a `Vec<u8>`).
 
 A comment wedged between every two tokens defeats every pattern that
 asks for one thing near another: `eval/**/(/**/$_POST` holds no
@@ -24,8 +28,8 @@ Everything else is kept byte for byte, markup and strings with their
 `//` and `#` included.
 */
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CodeView {
-    pub text: String,
+pub struct CodeView<T = String> {
+    pub text: T,
     /// What is run ([`Lexed::code_regions`]), in the view's offsets.
     pub code: Vec<Span>,
     /// The heredocs and nowdocs ([`Lexed::heredoc_spans`]), in the view's
@@ -46,7 +50,76 @@ struct Cut {
     raw: u32,
 }
 
-impl CodeView {
+/// What a view can be made of: text, or bytes.
+trait Source {
+    /// What the view of it is kept in.
+    type View: Default;
+
+    fn size(&self) -> usize;
+    fn part(&self, range: Range<usize>) -> Option<&Self>;
+    fn view(capacity: usize) -> Self::View;
+    fn len(view: &Self::View) -> usize;
+    fn push(view: &mut Self::View, part: &Self);
+    fn push_space(view: &mut Self::View);
+}
+
+impl Source for str {
+    type View = String;
+
+    fn size(&self) -> usize {
+        self.len()
+    }
+
+    fn part(&self, range: Range<usize>) -> Option<&str> {
+        self.get(range)
+    }
+
+    fn view(capacity: usize) -> String {
+        String::with_capacity(capacity)
+    }
+
+    fn len(view: &String) -> usize {
+        view.len()
+    }
+
+    fn push(view: &mut String, part: &str) {
+        view.push_str(part);
+    }
+
+    fn push_space(view: &mut String) {
+        view.push(' ');
+    }
+}
+
+impl Source for [u8] {
+    type View = Vec<u8>;
+
+    fn size(&self) -> usize {
+        self.len()
+    }
+
+    fn part(&self, range: Range<usize>) -> Option<&[u8]> {
+        self.get(range)
+    }
+
+    fn view(capacity: usize) -> Vec<u8> {
+        Vec::with_capacity(capacity)
+    }
+
+    fn len(view: &Vec<u8>) -> usize {
+        view.len()
+    }
+
+    fn push(view: &mut Vec<u8>, part: &[u8]) {
+        view.extend_from_slice(part);
+    }
+
+    fn push_space(view: &mut Vec<u8>) {
+        view.push(b' ');
+    }
+}
+
+impl<T> CodeView<T> {
     /**
     Where the view's byte `view_at` stands in the text the view was made
     of. A space the view put in place of a comment stands where that
@@ -63,17 +136,11 @@ impl CodeView {
         }
     }
 
-    /// The text's offset the view would give its next byte, as the cuts
-    /// so far have it.
-    fn expected(&self) -> usize {
-        let at = self.text.len();
-        self.cuts.last().map_or(at, |cut| cut.raw as usize + (at - cut.view as usize))
-    }
-
-    /// The view's next byte is the text's byte `raw`.
-    fn align(&mut self, raw: usize) {
-        if self.expected() != raw {
-            self.cuts.push(Cut { view: self.text.len() as u32, raw: raw as u32 });
+    /// The view's next byte, its byte `at`, is the text's byte `raw`.
+    fn align(&mut self, at: usize, raw: usize) {
+        let expected = self.cuts.last().map_or(at, |cut| cut.raw as usize + (at - cut.view as usize));
+        if expected != raw {
+            self.cuts.push(Cut { view: at as u32, raw: raw as u32 });
         }
     }
 }
@@ -81,8 +148,8 @@ impl CodeView {
 impl Lexed {
     /**
     The text with its comments removed ([`CodeView`] has the rules), and
-    the way back. `text` is the text these tokens were lexed
-    from; a token that is no range of it is left out.
+    the way back. `text` is the text these tokens were lexed from; a
+    token that is no range of it is left out.
 
     ```
     # #[cfg(feature = "php")] {
@@ -95,17 +162,34 @@ impl Lexed {
     ```
     */
     pub fn code_view(&self, text: &str) -> CodeView {
-        let mut view = CodeView { text: String::with_capacity(text.len()), ..CodeView::default() };
+        self.view_of(text)
+    }
+
+    /// [`Lexed::code_view`] of bytes that may not be UTF-8: what was
+    /// read of a file, lexed as it is.
+    pub fn code_view_bytes(&self, text: &[u8]) -> CodeView<Vec<u8>> {
+        self.view_of(text)
+    }
+
+    fn view_of<S: Source + ?Sized>(&self, text: &S) -> CodeView<S::View> {
+        let mut view = CodeView {
+            text: S::view(text.size()),
+            code: Vec::new(),
+            heredoc: Vec::new(),
+            literal: Vec::new(),
+            cuts: Vec::new(),
+        };
         let mut open: Option<usize> = self.tagless.then_some(0);
         let mut prev_wordy = false;
         for (i, t) in self.tokens.iter().enumerate() {
+            let at = S::len(&view.text);
             match t.kind {
                 /* the end of what is run, where it starts: with it gone, a
                    reader of the view cannot take the data behind a halt
                    for the code before it */
                 Kind::Dead => {
                     if let Some(o) = open.take() {
-                        view.code.push((o, view.text.len()));
+                        view.code.push((o, at));
                     }
                     continue;
                 }
@@ -115,31 +199,31 @@ impl Lexed {
                        separates already */
                     let next_wordy = self.tokens.get(i + 1).is_some_and(|n| n.kind.is_wordy());
                     if prev_wordy && next_wordy {
-                        view.align(t.start as usize);
-                        view.text.push(' ');
+                        view.align(at, t.start as usize);
+                        S::push_space(&mut view.text);
                         prev_wordy = false;
                     }
                     continue;
                 }
-                Kind::OpenTag if open.is_none() => open = Some(view.text.len()),
+                Kind::OpenTag if open.is_none() => open = Some(at),
                 Kind::CloseTag => {
                     if let Some(o) = open.take() {
-                        view.code.push((o, view.text.len() + t.len()));
+                        view.code.push((o, at + t.len()));
                     }
                 }
                 _ => {}
             }
-            let Some(kept) = text.get(t.range()) else { continue };
-            let at = view.text.len();
-            view.align(t.start as usize);
-            view.text.push_str(kept);
+            let Some(kept) = text.part(t.range()) else { continue };
+            view.align(at, t.start as usize);
+            S::push(&mut view.text, kept);
+            let end = S::len(&view.text);
             // as the span lists do: a literal the lexer is not sure of bounds nothing
             if !self.unterminated {
                 if t.kind.is_heredoc() {
-                    view.heredoc.push((at, view.text.len()));
+                    view.heredoc.push((at, end));
                 }
                 if t.kind.is_literal() {
-                    view.literal.push((at, view.text.len()));
+                    view.literal.push((at, end));
                 }
             }
             if !t.kind.is_space() {
@@ -147,7 +231,7 @@ impl Lexed {
             }
         }
         if let Some(o) = open {
-            view.code.push((o, view.text.len()));
+            view.code.push((o, S::len(&view.text)));
         }
         view
     }
@@ -210,5 +294,19 @@ mod tests {
         assert!(view.cuts.is_empty());
         assert_eq!((view.to_raw(0), view.to_raw(2), view.to_raw(9)), (0, 2, 9));
         assert_eq!(Lexed::default().code_view(""), CodeView::default());
+    }
+
+    /// Bytes that are no text have a view too, and the same way back.
+    #[test]
+    fn bytes_have_a_view() {
+        let (text, tokens) =
+            lexed(&[(Kind::Ident, "a"), (Kind::BlockComment, "/**/"), (Kind::Ident, "b"), (Kind::Punct, ";")]);
+        let mut raw = text.into_bytes();
+        raw[0] = 0xff;
+        let view = tokens.code_view_bytes(&raw);
+        assert_eq!(view.text, b"\xff b;");
+        assert_eq!((view.to_raw(1), view.to_raw(2), view.to_raw(4)), (1, 5, 7));
+        // tokens of a longer text take what is there
+        assert_eq!(tokens.code_view_bytes(b"ab").text, b"a ");
     }
 }
