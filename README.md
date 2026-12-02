@@ -54,6 +54,13 @@ The frame is one for every language, and each language is a feature:
   before, with the parentheses of an `if` and the braces of a block
   followed; names with their `\u` escapes, and the language's own white
   space.
+- **CSS** (feature `css`): `css::lex`, the tokenizer of CSS Syntax
+  Level 3 on bytes. `/* */` is the only comment, so what follows a `//`
+  is read; a string ends with its line; an unquoted `url(...)` is one
+  `Kind::Url` token in which no comment and no string opens; a name
+  holds its escapes, and `css::unescape` or `css::value` says what
+  `@\69mport` and `\75 rl(` spell. The one address two engines end at
+  different places sets `Lexed::split`.
 
 Input is bytes: a `&str`, or what was read of a file that may not be
 UTF-8. Every delimiter is ASCII, so in UTF-8 text a token starts and
@@ -97,6 +104,17 @@ let module = lex_as(src, Goal::Module);
 assert!(module.tokens.iter().any(|t| t.kind == Kind::Ident && t.text(src) == "evil"));
 ```
 
+```rust
+use minilex::css;
+
+// an address is not CSS, and a name is what it spells
+let src = r"@\69mport url(//x/*/a.css); b{}";
+let lexed = css::lex(src);
+assert!(lexed.comment_spans().is_empty());
+let first = lexed.tokens[0];
+assert_eq!(css::value(first.kind, first.of(src.as_bytes())).as_deref(), Some(&b"@import"[..]));
+```
+
 ## What a lexer here is not
 
 - Not a parser: there are no statements, no expressions and no tree.
@@ -116,7 +134,7 @@ assert!(module.tokens.iter().any(|t| t.kind == Kind::Ident && t.text(src) == "ev
 [dependencies.minilex]
 git = "https://github.com/Ukko-Ylijumala/minilex-rs"
 version = "0.1.2"
-features = ["php", "js"]
+features = ["php", "js", "css"]
 ```
 
 | Feature | Gives | Depends on |
@@ -124,6 +142,7 @@ features = ["php", "js"]
 | (always) | `Token`, `Kind`, `Lexed`, `CodeView`, `Lang`, `Span` | memchr, strum |
 | `php` | `php::lex`, `lex_as`, `Tags`, `has_script_tag`, `braced_code_end`; `php::strings`, `words`, `serialize`, `path` | |
 | `js` | `js::lex`, `lex_as`, `Goal` | |
+| `css` | `css::lex`, `value`, `unescape` | |
 
 ## Version History
 

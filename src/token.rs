@@ -44,7 +44,8 @@ pub enum Kind {
     LineComment,
     /// `$name`.
     Variable,
-    /// A name, with its namespace separators where the language has them.
+    /// A name, with its namespace separators where the language has
+    /// them, and with the `@` or `#` CSS writes in front of some.
     Ident,
     Number,
     /// `'...'`, quotes included.
@@ -64,6 +65,9 @@ pub enum Kind {
     Nowdoc,
     /// A regular expression literal with its flags.
     Regex,
+    /// CSS's `url(...)` with its address unquoted, from the name to the
+    /// `)`: no comment and no string opens inside it.
+    Url,
     /// An operator or a bracket, the longest the language has at that
     /// place.
     Punct,
@@ -114,7 +118,9 @@ pub struct Lexed {
     /// The text has a second reading that differs from this one: PHP's on
     /// a host where the doubtful openers open nothing (`php::Tags`),
     /// JavaScript's as a module, where the HTML-like comments are code
-    /// (`js::Goal`).
+    /// (`js::Goal`). In CSS it marks the one shape that two engines
+    /// read differently; there the flag is all there is, and the
+    /// module's docs say which reading was made.
     pub split: bool,
 }
 
@@ -136,12 +142,18 @@ impl Kind {
         matches!(self, Kind::Heredoc | Kind::Nowdoc)
     }
 
-    /// A string literal of any spelling. [`Kind::Backtick`] is not one:
-    /// its body is the most executed text in the file.
+    /// A string literal of any spelling, an unquoted address in CSS
+    /// among them. [`Kind::Backtick`] is not one: its body is the most
+    /// executed text in the file.
     pub const fn is_literal(self) -> bool {
         matches!(
             self,
-            Kind::SingleQuoted | Kind::DoubleQuoted | Kind::Template | Kind::Heredoc | Kind::Nowdoc
+            Kind::SingleQuoted
+                | Kind::DoubleQuoted
+                | Kind::Template
+                | Kind::Heredoc
+                | Kind::Nowdoc
+                | Kind::Url
         )
     }
 
@@ -158,9 +170,10 @@ impl Kind {
     }
 
     /// A token that would merge with a neighbour of the same sort if
-    /// nothing stood between them: `foo` and `bar`, `$a` and `1`.
+    /// nothing stood between them: `foo` and `bar`, `$a` and `1`, and in
+    /// CSS a name and the `url(` behind it.
     pub const fn is_wordy(self) -> bool {
-        matches!(self, Kind::Variable | Kind::Ident | Kind::Number)
+        matches!(self, Kind::Variable | Kind::Ident | Kind::Number | Kind::Url)
     }
 }
 

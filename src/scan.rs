@@ -19,6 +19,9 @@ use crate::token::Kind;
 pub(crate) static BLOCK_OPEN: &[u8] = b"/*";
 pub(crate) static BLOCK_CLOSE: &[u8] = b"*/";
 pub(crate) static LINE_COMMENT: &[u8] = b"//";
+/// The byte order mark in UTF-8: a decoder's to take off the front of a
+/// file, and no part of what the file says.
+pub(crate) static BOM: &[u8] = b"\xef\xbb\xbf";
 
 /// Where the first `needle` at or after `from` starts.
 pub(crate) fn find(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {

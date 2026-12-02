@@ -21,8 +21,10 @@ since that match is never found. Reading the view as well as the text
 does, and [`CodeView::to_raw`] places a hit in the view in the file.
 
 A removed comment leaves one space only where its neighbours would
-otherwise merge into a token that was never written (`foo/**/bar`);
-between punctuation it is simply gone, so `$_POST/**/[` reads `$_POST[`.
+otherwise merge into a token that was never written (`foo/**/bar`), or
+into the opening of a comment that was never written (`/` and `*`,
+which only CSS can have on the two sides of one); between punctuation
+it is simply gone, so `$_POST/**/[` reads `$_POST[`.
 Text that is never run ([`Kind::Dead`]) goes the way of a comment.
 Everything else is kept byte for byte, markup and strings with their
 `//` and `#` included.
@@ -56,6 +58,7 @@ trait Source {
     type View: Default;
 
     fn size(&self) -> usize;
+    fn byte(&self, at: usize) -> Option<u8>;
     fn part(&self, range: Range<usize>) -> Option<&Self>;
     fn view(capacity: usize) -> Self::View;
     fn len(view: &Self::View) -> usize;
@@ -68,6 +71,10 @@ impl Source for str {
 
     fn size(&self) -> usize {
         self.len()
+    }
+
+    fn byte(&self, at: usize) -> Option<u8> {
+        self.as_bytes().get(at).copied()
     }
 
     fn part(&self, range: Range<usize>) -> Option<&str> {
@@ -96,6 +103,10 @@ impl Source for [u8] {
 
     fn size(&self) -> usize {
         self.len()
+    }
+
+    fn byte(&self, at: usize) -> Option<u8> {
+        self.get(at).copied()
     }
 
     fn part(&self, range: Range<usize>) -> Option<&[u8]> {
@@ -181,6 +192,8 @@ impl Lexed {
         };
         let mut open: Option<usize> = self.tagless.then_some(0);
         let mut prev_wordy = false;
+        // the last token kept is a `/`, with nothing kept behind it yet
+        let mut prev_slash = false;
         for (i, t) in self.tokens.iter().enumerate() {
             let at = S::len(&view.text);
             match t.kind {
@@ -197,11 +210,19 @@ impl Lexed {
                     /* gone, unless a word stands on each side of it, which
                        removing it would fuse; white space on either side
                        separates already */
-                    let next_wordy = self.tokens.get(i + 1).is_some_and(|n| n.kind.is_wordy());
-                    if prev_wordy && next_wordy {
+                    let next = self.tokens.get(i + 1);
+                    let next_wordy = next.is_some_and(|n| n.kind.is_wordy());
+                    /* and unless the `/` before it and a `*` behind it
+                       would open a comment in the view that the text has
+                       not: where `//` is a comment that `/` is one's, so
+                       this is CSS's alone */
+                    let opens = prev_slash
+                        && next.is_some_and(|n| n.kind == Kind::Punct && text.byte(n.start as usize) == Some(b'*'));
+                    if (prev_wordy && next_wordy) || opens {
                         view.align(at, t.start as usize);
                         S::push_space(&mut view.text);
                         prev_wordy = false;
+                        prev_slash = false;
                     }
                     continue;
                 }
@@ -229,6 +250,7 @@ impl Lexed {
             if !t.kind.is_space() {
                 prev_wordy = t.kind.is_wordy();
             }
+            prev_slash = t.kind == Kind::Punct && t.end.checked_sub(1).and_then(|at| text.byte(at as usize)) == Some(b'/');
         }
         if let Some(o) = open {
             view.code.push((o, S::len(&view.text)));
@@ -294,6 +316,32 @@ mod tests {
         assert!(view.cuts.is_empty());
         assert_eq!((view.to_raw(0), view.to_raw(2), view.to_raw(9)), (0, 2, 9));
         assert_eq!(Lexed::default().code_view(""), CodeView::default());
+    }
+
+    /// A `/` and a `*` with only a comment between them stay apart: the
+    /// view opens no comment the text has not.
+    #[test]
+    fn a_comment_removed_opens_no_other() {
+        use Kind as K;
+        let (text, tokens) = lexed(&[
+            (K::Ident, "a"),
+            (K::Punct, "/"),
+            (K::BlockComment, "/*1*/"),
+            (K::BlockComment, "/*2*/"),
+            (K::Punct, "*"),
+            (K::Ident, "b"),
+            (K::Punct, "/"),
+            (K::Whitespace, " "),
+            (K::BlockComment, "/*3*/"),
+            (K::Punct, "*"),
+            (K::Punct, "/"),
+            (K::BlockComment, "/*4*/"),
+            (K::Punct, "+"),
+        ]);
+        let view = tokens.code_view(&text);
+        assert_eq!(view.text, "a/ *b/ */+");
+        assert_eq!(view.to_raw(2), text.find("/*2*/").unwrap());
+        assert_eq!(view.to_raw(3), text.find("*b").unwrap());
     }
 
     /// Bytes that are no text have a view too, and the same way back.

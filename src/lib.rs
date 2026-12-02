@@ -30,6 +30,9 @@ by default:
 - `js`: JavaScript, with template literals lexed through their
   interpolations, regular expressions told from division as far as a
   lexer can, and the comments a script has and a module has not.
+- `css`: CSS by the tokenizer of its syntax, with the unquoted address
+  of a `url(...)` as the one token it is, and names read through their
+  escapes.
 
 Input is bytes: a `&str`, or what was read of a file that may not be
 UTF-8. Every delimiter is ASCII, so in UTF-8 text a token starts and
@@ -37,15 +40,23 @@ ends between characters.
 */
 
 // with no language built in, nothing calls what the lexers share
-#![cfg_attr(not(any(feature = "php", feature = "js")), allow(dead_code))]
+#![cfg_attr(
+    not(any(feature = "php", feature = "js", feature = "css")),
+    allow(dead_code)
+)]
 
 mod lang;
 // each language uses some of what they share, and not every build has them all
-#[cfg_attr(not(feature = "php"), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "php", feature = "js", feature = "css")),
+    allow(dead_code)
+)]
 mod scan;
 mod token;
 mod view;
 
+#[cfg(feature = "css")]
+pub mod css;
 #[cfg(feature = "js")]
 pub mod js;
 #[cfg(feature = "php")]

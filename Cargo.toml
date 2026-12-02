@@ -21,6 +21,8 @@ default = []
 php = []
 # `js`: the lexer of JavaScript
 js = []
+# `css`: the lexer of CSS, and what its names and strings spell
+css = []
 
 [dependencies]
 memchr = "2"

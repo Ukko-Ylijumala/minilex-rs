@@ -90,6 +90,8 @@ impl Lang {
             Lang::Php => Some(crate::php::lex(text)),
             #[cfg(feature = "js")]
             Lang::Js => Some(crate::js::lex(text)),
+            #[cfg(feature = "css")]
+            Lang::Css => Some(crate::css::lex(text)),
             _ => {
                 let _ = text;
                 None
