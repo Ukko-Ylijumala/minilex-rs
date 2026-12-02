@@ -88,6 +88,8 @@ impl Lang {
         match self {
             #[cfg(feature = "php")]
             Lang::Php => Some(crate::php::lex(text)),
+            #[cfg(feature = "js")]
+            Lang::Js => Some(crate::js::lex(text)),
             _ => {
                 let _ = text;
                 None

@@ -27,6 +27,9 @@ by default:
 - `php`: PHP inside its markup, with its two readings of the doubtful
   opening tags, heredocs, interpolation read as code, and the text after
   `__halt_compiler();`. With it, what PHP's string literals hold.
+- `js`: JavaScript, with template literals lexed through their
+  interpolations, regular expressions told from division as far as a
+  lexer can, and the comments a script has and a module has not.
 
 Input is bytes: a `&str`, or what was read of a file that may not be
 UTF-8. Every delimiter is ASCII, so in UTF-8 text a token starts and
@@ -34,13 +37,17 @@ ends between characters.
 */
 
 // with no language built in, nothing calls what the lexers share
-#![cfg_attr(not(feature = "php"), allow(dead_code))]
+#![cfg_attr(not(any(feature = "php", feature = "js")), allow(dead_code))]
 
 mod lang;
+// each language uses some of what they share, and not every build has them all
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
 mod scan;
 mod token;
 mod view;
 
+#[cfg(feature = "js")]
+pub mod js;
 #[cfg(feature = "php")]
 pub mod php;
 

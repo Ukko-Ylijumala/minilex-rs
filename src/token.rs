@@ -111,8 +111,10 @@ pub struct Lexed {
     /// no opening tag, or PHP's with no tag anywhere (as `eval` reads its
     /// argument).
     pub tagless: bool,
-    /// PHP only: the text reads differently on a host where the doubtful
-    /// openers open nothing. See `php::Tags`.
+    /// The text has a second reading that differs from this one: PHP's on
+    /// a host where the doubtful openers open nothing (`php::Tags`),
+    /// JavaScript's as a module, where the HTML-like comments are code
+    /// (`js::Goal`).
     pub split: bool,
 }
 

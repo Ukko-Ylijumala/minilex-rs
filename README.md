@@ -16,8 +16,9 @@ The frame is one for every language, and each language is a feature:
   (`code_regions`), where the comments are (`comment_spans`), where the
   strings are (`literal_spans`, and `heredoc_spans` for the ones nobody
   opens by accident).
-- **The code view.** `Lexed::code_view` is the text with its comments
-  removed, and the way back to the original offsets. A comment between
+- **The code view.** `Lexed::code_view` (or `code_view_bytes`, for a
+  file that is not UTF-8) is the text with its comments removed, and the
+  way back to the original offsets. A comment between
   every two tokens (`eval/**/(/**/$_POST`) hides them from any pattern
   that asks for one thing near another; the view is what such a pattern
   is also run over, and `CodeView::to_raw` places a hit in the file.
@@ -43,6 +44,16 @@ The frame is one for every language, and each language is a feature:
   (`is_serialized`), without a panic, a deep recursion or a large
   allocation in reach of the input; `php::path` is `dirname()` and a
   concatenated path tidied.
+
+- **JavaScript** (feature `js`): `js::lex`. Comments ended by every
+  line break the language has, the two invisible separators (U+2028,
+  U+2029) included; the HTML-like comments a script has and a module
+  has not (`Lexed::split`, `js::Goal`); strings that end with their
+  line; template literals lexed through their `${...}`, so the code
+  there is code; regular expressions told from division by the token
+  before, with the parentheses of an `if` and the braces of a block
+  followed; names with their `\u` escapes, and the language's own white
+  space.
 
 Input is bytes: a `&str`, or what was read of a file that may not be
 UTF-8. Every delimiter is ASCII, so in UTF-8 text a token starts and
@@ -70,6 +81,22 @@ let hit = view.text.find("$_POST").unwrap();
 assert_eq!(view.to_raw(hit), src.find("$_POST").unwrap());
 ```
 
+```rust
+use minilex::Kind;
+use minilex::js::{Goal, lex, lex_as};
+
+// what follows the separator runs: the comment ended there
+let src = "// harmless\u{2028}evil()";
+assert!(lex(src).code_view(src).text.contains("evil()"));
+
+// a comment to a script, operators to a module
+let src = "a<!--b; evil()";
+let script = lex(src);
+assert!(script.split);
+let module = lex_as(src, Goal::Module);
+assert!(module.tokens.iter().any(|t| t.kind == Kind::Ident && t.text(src) == "evil"));
+```
+
 ## What a lexer here is not
 
 - Not a parser: there are no statements, no expressions and no tree.
@@ -77,6 +104,11 @@ assert_eq!(view.to_raw(hit), src.find("$_POST").unwrap());
   a keyword, a constant or a function called is the reader's question.
 - Not strict. Nothing is rejected, so that nothing can be hidden behind
   a syntax error.
+- Not certain where the language is not. Whether a `/` in JavaScript
+  divides is a parser's question; the lexer's answer agrees with a
+  parser's on every file it was compared on, and where it has to guess
+  it guesses the way that hides nothing (see the `js` module's docs).
+  JSX and TypeScript's types are read as the JavaScript they nearly are.
 
 ## Installation
 
@@ -89,8 +121,9 @@ features = ["php"]
 
 | Feature | Gives | Depends on |
 |---|---|---|
-| (always) | `Token`, `Kind`, `Lexed`, `CodeView`, `Lang` | memchr, strum |
+| (always) | `Token`, `Kind`, `Lexed`, `CodeView`, `Lang`, `Span` | memchr, strum |
 | `php` | `php::lex`, `lex_as`, `Tags`, `has_script_tag`, `braced_code_end`; `php::strings`, `words`, `serialize`, `path` | |
+| `js` | `js::lex`, `lex_as`, `Goal` | |
 
 ## Version History
 

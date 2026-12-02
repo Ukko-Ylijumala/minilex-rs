@@ -7,18 +7,20 @@ readme = "README.md"
 repository = "https://github.com/Ukko-Ylijumala/minilex-rs"
 license = "MIT OR Apache-2.0"
 categories = ["parser-implementations", "text-processing"]
-keywords = ["lexer", "tokenizer", "php"]
+keywords = ["lexer", "tokenizer", "php", "javascript"]
 publish = false
 edition = "2024"
-# the 2024 edition's floor
-rust-version = "1.85"
+# let chains
+rust-version = "1.88"
 
 # The frame (tokens, the code view, the language of a file) is always
 # built; each language is a feature and none is on by default.
 [features]
 default = []
-# `php`: the lexer of PHP inside its markup
+# `php`: the lexer of PHP inside its markup, and what its strings hold
 php = []
+# `js`: the lexer of JavaScript
+js = []
 
 [dependencies]
 memchr = "2"
