@@ -1,6 +1,6 @@
 [package]
 name = "minilex"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["Mikko Tanner <mikko.tanner@gmail.com>"]
 description = "Lossless lexers for source text that may be hostile: every byte in one token, a comment-free view with the way back, and what each language's strings hold"
 readme = "README.md"

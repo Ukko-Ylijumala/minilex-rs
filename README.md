@@ -83,7 +83,7 @@ assert_eq!(view.to_raw(hit), src.find("$_POST").unwrap());
 ```toml
 [dependencies.minilex]
 git = "https://github.com/Ukko-Ylijumala/minilex-rs"
-version = "0.1.0"
+version = "0.1.1"
 features = ["php"]
 ```
 
@@ -94,6 +94,9 @@ features = ["php"]
 
 ## Version History
 
+- 0.1.1: `php::strings`, `php::words`, `php::serialize` and
+  `php::path`: what zoner-malware-scan, wp-meta, wp-scanner and minitui
+  each had of PHP's strings, keywords and formats, as bytes
 - 0.1.0: the frame (tokens, the code view with a compact way back, the
   language of a file) and the PHP lexer, out of zoner-malware-scan,
   reading bytes instead of text
