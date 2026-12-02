@@ -69,6 +69,15 @@ The frame is one for every language, and each language is a feature:
   included, so the code there is code; numbers by their grammar
   (`1if x else 2`). `py::coding` is the encoding a file declares, for
   the files whose bytes are not their text.
+- **Perl** (feature `perl`): `perl::lex`, following perl's own lexer
+  (`toke.c` of 5.38) through what it expects next, which is what tells
+  a pattern from a division, a block from a hash and a handle read from
+  a comparison. POD as a comment; quoting words with any delimiter, and
+  the places where `q`, `s` and `y` quote nothing; heredocs as a name
+  and a body, with the code between them read; formats; the text after
+  `__END__`; the replacement of an `s///e` lexed as the code it is; the
+  subs a file declares and their prototypes remembered. `perl::words`
+  is perl's keywords, for telling `print` from a name.
 
 Input is bytes: a `&str`, or what was read of a file that may not be
 UTF-8. Every delimiter is ASCII, so in UTF-8 text a token starts and
@@ -135,6 +144,24 @@ assert_eq!(names, ["eval", "d", "r", "w"]);
 assert_eq!(py::coding(b"# -*- coding: utf-7 -*-\n"), Some(&b"utf-7"[..]));
 ```
 
+```rust
+use minilex::Kind;
+use minilex::perl;
+
+// the `#` of `$#list` opens no comment, and the replacement is code with a comment of its own
+let src = "$n = $#list / 2; s{(\\w+)}{ system($1) # why\n }e;";
+let lexed = perl::lex(src);
+assert_eq!(lexed.comment_spans().len(), 1);
+let view = lexed.code_view(src);
+assert!(view.text.contains("system($1)") && !view.text.contains("why"));
+
+// documentation hides nothing that runs, and nothing runs after the end
+let src = "=pod\n\n=cut\nevil();\n__END__\nnot_run();\n";
+let names: Vec<&str> =
+    perl::lex(src).tokens.iter().filter(|t| t.kind == Kind::Ident).map(|t| t.text(src)).collect();
+assert_eq!(names, ["evil", "__END__"]);
+```
+
 ## What a lexer here is not
 
 - Not a parser: there are no statements, no expressions and no tree.
@@ -150,6 +177,11 @@ assert_eq!(py::coding(b"# -*- coding: utf-7 -*-\n"), Some(&b"utf-7"[..]));
 - Not a decoder. Python reads a file through the codec it declares and
   normalises its names; a lexer reads the bytes. `py::coding` says when
   that matters.
+- Not perl. Perl is lexed by what its names are, and perl knows the
+  subs a module exports where a lexer knows only the ones the file
+  declares. A name from elsewhere is read as perl reads a name it has
+  not seen (see the `perl` module's docs for what follows from that).
+  What a Perl string or pattern interpolates stays inside its token.
 
 ## Installation
 
@@ -167,6 +199,7 @@ features = ["php", "js", "css", "py"]
 | `js` | `js::lex`, `lex_as`, `Goal` | |
 | `css` | `css::lex`, `value`, `unescape` | |
 | `py` | `py::lex`, `coding` | |
+| `perl` | `perl::lex`; `perl::words` | |
 
 ## Version History
 

@@ -154,6 +154,8 @@ impl Lang {
             Lang::Css => Some(crate::css::lex(text)),
             #[cfg(feature = "py")]
             Lang::Py => Some(crate::py::lex(text)),
+            #[cfg(feature = "perl")]
+            Lang::Perl => Some(crate::perl::lex(text)),
             _ => {
                 let _ = text;
                 None
@@ -236,7 +238,10 @@ mod tests {
     #[test]
     fn a_language_without_a_lexer_lexes_nothing() {
         assert_eq!(Lang::Plain.lex("x"), None);
+        #[cfg(not(feature = "perl"))]
         assert_eq!(Lang::Perl.lex("x"), None);
+        #[cfg(feature = "perl")]
+        assert_eq!(Lang::Perl.lex("x").map(|l| l.tokens.len()), Some(1));
         #[cfg(feature = "php")]
         assert_eq!(Lang::Php.lex("<?php x;").map(|l| l.tagless), Some(false));
         #[cfg(feature = "js")]

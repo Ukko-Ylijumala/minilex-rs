@@ -36,6 +36,10 @@ by default:
   escapes.
 - `py`: Python, with f-strings lexed through their replacement fields
   and format specifications, and the encoding a source file declares.
+- `perl`: Perl by the states of perl's own lexer, which tell a pattern
+  from a division and a block from a hash: POD, heredocs, formats and
+  the text after `__END__`, quoting with any delimiter, and the code of
+  a substitution that evaluates read as code.
 
 Input is bytes: a `&str`, or what was read of a file that may not be
 UTF-8. Every delimiter is ASCII, so in UTF-8 text a token starts and
@@ -44,14 +48,14 @@ ends between characters.
 
 // with no language built in, nothing calls what the lexers share
 #![cfg_attr(
-    not(any(feature = "php", feature = "js", feature = "css", feature = "py")),
+    not(any(feature = "php", feature = "js", feature = "css", feature = "py", feature = "perl")),
     allow(dead_code)
 )]
 
 mod lang;
 // each language uses some of what they share, and not every build has them all
 #[cfg_attr(
-    not(all(feature = "php", feature = "js", feature = "css", feature = "py")),
+    not(all(feature = "php", feature = "js", feature = "css", feature = "py", feature = "perl")),
     allow(dead_code)
 )]
 mod scan;
@@ -62,6 +66,8 @@ mod view;
 pub mod css;
 #[cfg(feature = "js")]
 pub mod js;
+#[cfg(feature = "perl")]
+pub mod perl;
 #[cfg(feature = "php")]
 pub mod php;
 #[cfg(feature = "py")]

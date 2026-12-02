@@ -1,0 +1,141 @@
+// Copyright (c) 2026 Mikko Tanner. All rights reserved.
+
+/*!
+Perl, as perl's own lexer reads it: [`lex`] gives every byte of a source
+file to exactly one token.
+
+Perl is lexed by what came before. A `/` divides or opens a pattern, a
+`{` opens a block or a hash, a `<` compares or reads a handle, and
+`=head1` is documentation only where a statement could start: each is
+answered by whether a value has just ended, and by what the brackets
+that are open were opened as. The lexer here is perl's (`toke.c` of perl
+5.38) followed through those questions state for state, so that a
+comment is where perl has one and a string ends where perl ends it.
+
+- **Comments.** `#` to the end of its line, where a token could start:
+  not in `$#array`, not as the delimiter of a quoting word it is glued
+  to (`q#...#`), not inside a pattern. The `#!` line is one.
+- **Documentation.** POD is one
+  [`Kind::BlockComment`](crate::Kind::BlockComment): from a line that
+  starts with `=` and a letter, where a statement could start, through
+  the line that starts with `=cut`. The end of the text ends it as
+  well, and that is no error to perl either.
+- **Strings.** `'...'`, `"..."`, and the quoting words with whatever
+  delimiter they are given, brackets nesting: `q` and `qw` are
+  [`Kind::SingleQuoted`](crate::Kind::SingleQuoted), `qq` is
+  [`Kind::DoubleQuoted`](crate::Kind::DoubleQuoted), `qx` and backticks
+  are [`Kind::Backtick`](crate::Kind::Backtick). White space and
+  comments may stand between the word and its delimiter, and a string
+  runs over as many lines as it likes. Before `=>`, behind `->` and
+  alone in a subscript (`$h{q}`) a quoting word quotes nothing.
+- **Patterns.** `m`, `qr`, `s`, `tr`, `y`, and a bare `/.../` where a
+  term may start: one [`Kind::Regex`](crate::Kind::Regex) with both of
+  its parts and its flags. No `#` and no quote opens anything in it.
+- **Code in a substitution.** With the `e` flag the replacement of a
+  substitution is code, and is lexed as code: `s{a}{ f($1) # why }e` is
+  the piece `s{a}{`, the tokens of the code, a comment among them, and
+  the piece `}e`, both pieces [`Kind::Regex`](crate::Kind::Regex). Such
+  code may hold substitutions of its own.
+- **Heredocs.** Two tokens of one kind: what names it (`<<EOF`,
+  `<<"EOF"`, `<<~EOF`) and its body, from the start of the next line
+  through the line that ends it. The rest of the naming line is code
+  between the two, and several heredocs named on one line have their
+  bodies one after another.
+  [`Kind::Heredoc`](crate::Kind::Heredoc) interpolates,
+  [`Kind::Nowdoc`](crate::Kind::Nowdoc) (`<<'EOF'`) does not, and
+  ``<<`EOF` `` is a command, [`Kind::Backtick`](crate::Kind::Backtick).
+  Behind a value `<<` shifts.
+- **Formats.** The picture lines of a `format NAME =`, through the
+  line that is a lone `.`, are one
+  [`Kind::Heredoc`](crate::Kind::Heredoc).
+- **The end of the program.** What follows `__END__` or `__DATA__` is
+  [`Kind::Dead`](crate::Kind::Dead), and so is everything from a
+  control-D or a control-Z that stands where code could.
+- **Variables.** [`Kind::Variable`](crate::Kind::Variable) is a sigil
+  and its name: `$x`, `@x`, `%x`, `&x`, `*x`, `$#x`, `$Foo::x`,
+  `${name}`, `${^NAME}`, and the punctuation variables (`$_`, `$&`,
+  `$'`, `$$`). A sigil that dereferences (`@$x`, `%{ ... }`,
+  `$#{ ... }`) is a [`Kind::Punct`](crate::Kind::Punct) before what it
+  is applied to. Behind a value `%`, `&` and `*` are operators.
+- **Names.** With their packages (`Foo::Bar`, `SUPER::new`). A name
+  before `=>`, a method's name behind `->` and a word alone in a
+  subscript are names whatever they spell. A file test (`-e`) is one
+  [`Kind::Punct`](crate::Kind::Punct); the operators that are words
+  (`eq`, `x`, `and`) are names, and [`words`] says which.
+- **Handles.** `<FH>`, `<$fh>`, `<>` and `<<>>` read a line and are one
+  [`Kind::Punct`](crate::Kind::Punct) each; anything else between the
+  angles is a pattern of file names (`<*.c>`), a string that
+  interpolates.
+- **Subs.** A prototype is its characters, a
+  [`Kind::Punct`](crate::Kind::Punct) each, so that `($$)` holds no
+  variable; a signature is code, defaults included; an attribute's
+  parameter (`:Foo(...)`) is one string.
+- **Recovery.** A file perl would refuse is still lexed. A string, a
+  pattern, a heredoc or a format the text ends in: each sets
+  [`Lexed::unterminated`](crate::Lexed::unterminated). A byte no token
+  starts with, which is a control character that is no white space, is
+  [`Kind::Unknown`](crate::Kind::Unknown).
+
+The whole text is code: [`Lexed::tagless`](crate::Lexed::tagless) is
+set.
+
+## What stays inside a token
+
+A string, a pattern and a heredoc's body are one token each, and what
+they interpolate is not followed: the code of `"@{[ f() ]}"` and of
+`(?{ ... })` in a pattern is inside its token. The one place code is
+read out of a quoting construct is the replacement of `s///e`, which is
+nothing but code.
+
+It stays in the token there too in three cases: where a delimiter
+stands escaped in the replacement (`s/a/"\/"/e`), since perl takes the
+backslash out before it reads the code and the bytes of the file are
+then not the program; where the code is deeper than eight substitutions
+inside each other; and where the replacement is empty.
+
+A heredoc named inside such code has its body looked for inside the
+code. perl takes it from behind the substitution's last line when the
+code has no line left for it; that is not followed, and
+[`Lexed::unterminated`](crate::Lexed::unterminated) is set.
+
+## One reading, but for one place
+
+The reading is perl 5.38's. What a newer perl reads otherwise is
+`'` between two names: the package separator of perl 4, so that
+`isn't` is one name and `$main'x` one variable. From 5.42 on a file can
+turn that off (`use v5.42`), and then `isn` is a name and `'t` opens a
+string. The lexer reads the one name, which hides nothing, and sets
+[`Lexed::split`](crate::Lexed::split) where such a name stands in the
+code.
+
+The words a feature turns on (`say`, `state`, `try`, `class`, `field`)
+are read as the keywords they are with it, whether or not the file asks
+for the feature.
+
+## What a lexer cannot know
+
+- **What a name is.** perl has compiled every `use` before it reads the
+  next line, and knows which names are subroutines and what their
+  prototypes take. A lexer knows the ones the file itself declares, and
+  those are followed: after `sub ok { }`, `ok /x/` holds a pattern, and
+  after `sub pi() { }`, `pi / 2` a division. A name from elsewhere is
+  read the way perl reads a name it has not seen: as a string, with an
+  operator behind it. A pattern behind such a name (`ok /^a/`, with
+  `ok` imported) is therefore read as a division and its text as code;
+  in the 9,785 Perl files of a Linux installation this was measured on,
+  no pattern stood there. The one guess made against perl's reading is a
+  heredoc behind such a name (`croak <<EOF`), which is no shift by a
+  string.
+- **What a module does to the text.** A source filter rewrites the
+  file before perl reads it, and a keyword plugin reads a stretch of it
+  by rules of its own. Neither can be seen from the text.
+- **The encoding.** Every byte past ASCII is part of a name, with
+  `use utf8` or without, so a character that is no letter is one too.
+  As a quote's delimiter such a character is taken whole where white
+  space stands before it (`q «...«`).
+*/
+
+mod lexer;
+pub mod words;
+
+pub use lexer::lex;

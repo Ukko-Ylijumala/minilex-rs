@@ -38,23 +38,27 @@ pub enum Kind {
     Whitespace,
     /// White space holding at least one line break.
     Newline,
-    /// `/* ... */`, a docblock too.
+    /// `/* ... */`, a docblock too; Perl's documentation (POD), from its
+    /// `=word` line through its `=cut` line.
     BlockComment,
     /// `// ...` or `# ...`, without the line break that ends it.
     LineComment,
-    /// `$name`.
+    /// `$name`; in Perl a name behind any of its sigils (`@list`,
+    /// `%hash`, `&code`, `*glob`, `$#list`).
     Variable,
     /// A name, with its namespace separators where the language has
     /// them, and with the `@` or `#` CSS writes in front of some.
     Ident,
     Number,
     /// `'...'`, quotes included, and Python's prefix (`r'...'`) and
-    /// tripled quotes with them.
+    /// tripled quotes with them. Perl's `q` and `qw` with their
+    /// delimiters.
     SingleQuoted,
-    /// `"..."`, likewise.
+    /// `"..."`, likewise, and Perl's `qq`.
     DoubleQuoted,
-    /// PHP's `` `...` ``: a shell command spelled as syntax, and so no
-    /// string to anything that asks what a text runs.
+    /// PHP's and Perl's `` `...` ``: a shell command spelled as syntax,
+    /// and so no string to anything that asks what a text runs. Perl's
+    /// `qx` and a heredoc named in backticks are the same thing.
     Backtick,
     /// A piece of a JavaScript template literal: from its backtick or the
     /// `}` that ends an interpolation, to the `${` that opens the next
@@ -62,22 +66,30 @@ pub enum Kind {
     /// its prefix or a `}` to a `{` or the closing quote, a format
     /// specification included.
     Template,
-    /// `<<<ID` to its closing `ID`: a string that interpolates.
+    /// `<<<ID` to its closing `ID`: a string that interpolates. In
+    /// Perl two tokens, `<<ID` and the body that starts on the next
+    /// line, with the rest of the first line between them; the picture
+    /// of a Perl `format` as well.
     Heredoc,
-    /// `<<<'ID'` to its closing `ID`: a string that does not.
+    /// `<<<'ID'` to its closing `ID`: a string that does not. Perl's
+    /// `<<'ID'` and its body, likewise two tokens.
     Nowdoc,
-    /// A regular expression literal with its flags.
+    /// A regular expression literal with its flags. In Perl a match,
+    /// a substitution or a transliteration with both of its parts; of
+    /// a substitution whose replacement is code (`s///e`), the pieces
+    /// before and behind that code.
     Regex,
     /// CSS's `url(...)` with its address unquoted, from the name to the
     /// `)`: no comment and no string opens inside it.
     Url,
     /// An operator or a bracket, the longest the language has at that
-    /// place.
+    /// place. Perl's file tests (`-e`) and its reading of a handle
+    /// (`<FH>`) are one each.
     Punct,
     /// A byte no token starts with.
     Unknown,
     /// Text the interpreter never reads as code: what follows PHP's
-    /// `__halt_compiler();`.
+    /// `__halt_compiler();`, or Perl's `__END__` and `__DATA__`.
     Dead,
 }
 
@@ -121,10 +133,10 @@ pub struct Lexed {
     /// The text has a second reading that differs from this one: PHP's on
     /// a host where the doubtful openers open nothing (`php::Tags`),
     /// JavaScript's as a module, where the HTML-like comments are code
-    /// (`js::Goal`). In CSS and Python it marks the one shape each has
-    /// that two engines or two versions read differently; there the
-    /// flag is all there is, and the module's docs say which reading
-    /// was made.
+    /// (`js::Goal`). In CSS, Python and Perl it marks the one shape
+    /// each has that two engines or two versions read differently;
+    /// there the flag is all there is, and the module's docs say which
+    /// reading was made.
     pub split: bool,
 }
 

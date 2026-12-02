@@ -25,6 +25,8 @@ js = []
 css = []
 # `py`: the lexer of Python, and the encoding a source file declares
 py = []
+# `perl`: the lexer of Perl, and its keywords
+perl = []
 
 [dependencies]
 memchr = "2"
