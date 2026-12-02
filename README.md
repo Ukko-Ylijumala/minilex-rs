@@ -156,7 +156,7 @@ assert_eq!(py::coding(b"# -*- coding: utf-7 -*-\n"), Some(&b"utf-7"[..]));
 ```toml
 [dependencies.minilex]
 git = "https://github.com/Ukko-Ylijumala/minilex-rs"
-version = "0.1.2"
+version = "0.1.3"
 features = ["php", "js", "css", "py"]
 ```
 
@@ -170,6 +170,10 @@ features = ["php", "js", "css", "py"]
 
 ## Version History
 
+- 0.1.3: `css::lex` and `py::lex`, the CSS and Python lexers, with
+  `css::value`/`unescape` and `py::coding`; `Kind::Url`; `Lang::Py` and
+  `Lang::of_shebang`. The code view keeps a `/` and a `*` apart when
+  only a comment stood between them
 - 0.1.2: `js::lex`, the JavaScript lexer; `Lexed::code_view_bytes`, a
   code view of a file that is not UTF-8. Needs Rust 1.88, as the
   earlier versions did without saying so
