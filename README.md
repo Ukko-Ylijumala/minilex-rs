@@ -188,8 +188,8 @@ assert_eq!(names, ["evil", "__END__"]);
 ```toml
 [dependencies.minilex]
 git = "https://github.com/Ukko-Ylijumala/minilex-rs"
-version = "0.1.3"
-features = ["php", "js", "css", "py"]
+version = "0.1.4"
+features = ["php", "js", "css", "py", "perl"]
 ```
 
 | Feature | Gives | Depends on |
@@ -203,6 +203,8 @@ features = ["php", "js", "css", "py"]
 
 ## Version History
 
+- 0.1.4: `perl::lex`, the Perl lexer, after perl's own, with
+  `perl::words`, its keywords
 - 0.1.3: `css::lex` and `py::lex`, the CSS and Python lexers, with
   `css::value`/`unescape` and `py::coding`; `Kind::Url`; `Lang::Py` and
   `Lang::of_shebang`. The code view keeps a `/` and a `*` apart when
