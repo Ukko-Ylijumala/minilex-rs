@@ -1,0 +1,87 @@
+# minilex
+
+Lossless lexers for source text that may have been written to be
+misread. A lexer here gives every byte of its input to exactly one
+token, in order, and never fails: a string or a comment that does not
+close runs to the end of the text, a byte nothing starts with is a token
+of its own, and both are counted in what comes back. A file its
+interpreter would refuse is still a file somebody may have written to be
+refused by the reader and run by the server.
+
+The frame is one for every language, and each language is a feature:
+
+- **Tokens.** `Token` is a kind and a byte range (two `u32`), `Kind` is
+  one set for all languages, and `Lexed` is the tokens of a text with
+  what the lexer had to recover from. From it: where the code is
+  (`code_regions`), where the comments are (`comment_spans`), where the
+  strings are (`literal_spans`, and `heredoc_spans` for the ones nobody
+  opens by accident).
+- **The code view.** `Lexed::code_view` is the text with its comments
+  removed, and the way back to the original offsets. A comment between
+  every two tokens (`eval/**/(/**/$_POST`) hides them from any pattern
+  that asks for one thing near another; the view is what such a pattern
+  is also run over, and `CodeView::to_raw` places a hit in the file.
+  `Lexed::has_inline_comment` says whether a text needs one at all.
+- **The language of a file.** `Lang::of` by its name, `Lang::lex` to
+  read it with the lexer built in for it.
+- **PHP** (feature `php`): `php::lex`. Markup and code, with the script
+  element PHP 5 took; the two readings of a file whose opening tags are
+  doubtful (`Lexed::split`, `php::Tags`); comments ended by a line break
+  of either kind or by `?>`; every string one token, with `{$...}` and
+  `${...}` read as the code they are; heredoc and nowdoc with PHP 7.3's
+  indented closing; a git conflict marker that is no heredoc; and the
+  text after `__halt_compiler();`, which never runs.
+
+Input is bytes: a `&str`, or what was read of a file that may not be
+UTF-8. Every delimiter is ASCII, so in UTF-8 text a token starts and
+ends between characters.
+
+```rust
+use minilex::Kind;
+use minilex::php::lex;
+
+let src = "<p><?= $a /* note */ ?></p>";
+let lexed = lex(src);
+for token in &lexed.tokens {
+    println!("{:>5} {:<13} {:?}", token.start, token.kind, token.text(src));
+}
+assert_eq!(lexed.comment_spans(), [(10, 20)]);
+```
+
+```rust
+let src = "<?php eval/**/(/**/$_POST/**/['c']);";
+let lexed = minilex::php::lex(src);
+assert!(lexed.has_inline_comment());
+let view = lexed.code_view(src);
+assert_eq!(view.text, "<?php eval($_POST['c']);");
+let hit = view.text.find("$_POST").unwrap();
+assert_eq!(view.to_raw(hit), src.find("$_POST").unwrap());
+```
+
+## What a lexer here is not
+
+- Not a parser: there are no statements, no expressions and no tree.
+- Not a judge of what a name is. A name is `Kind::Ident`; whether it is
+  a keyword, a constant or a function called is the reader's question.
+- Not strict. Nothing is rejected, so that nothing can be hidden behind
+  a syntax error.
+
+## Installation
+
+```toml
+[dependencies.minilex]
+git = "https://github.com/Ukko-Ylijumala/minilex-rs"
+version = "0.1.0"
+features = ["php"]
+```
+
+| Feature | Gives | Depends on |
+|---|---|---|
+| (always) | `Token`, `Kind`, `Lexed`, `CodeView`, `Lang` | memchr, strum |
+| `php` | `php::lex`, `lex_as`, `Tags`, `has_script_tag`, `braced_code_end` | |
+
+## Version History
+
+- 0.1.0: the frame (tokens, the code view with a compact way back, the
+  language of a file) and the PHP lexer, out of zoner-malware-scan,
+  reading bytes instead of text

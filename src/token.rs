@@ -1,0 +1,382 @@
+// Copyright (c) 2026 Mikko Tanner. All rights reserved.
+
+/*!
+What every lexer here answers in: [`Token`]s, each a byte range of the
+text and its [`Kind`], and [`Lexed`], the tokens of one text with what the
+lexer had to recover from on the way.
+
+The kinds are one set for all the languages, so that what is built on
+them (the code view, a rule's "not in a comment", a viewer's colours) is
+written once. A kind only one language has (PHP's tags, JavaScript's
+template literals) is simply never given by the others.
+*/
+
+use std::ops::Range;
+
+use strum::Display;
+
+/// A stretch of a text in bytes: where it starts, and where it ends
+/// (exclusive).
+pub type Span = (usize, usize);
+
+/**
+What a token is, as far as lexing alone can tell. A name is a name here:
+whether it is a keyword, a constant or a function called is the reader's
+question, and each language's module has the tables to answer it with.
+*/
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display)]
+#[strum(serialize_all = "snake_case")]
+#[non_exhaustive]
+pub enum Kind {
+    /// Text outside the code: the HTML around PHP.
+    Markup,
+    /// What enters the code from markup: `<?php`, `<?=`, `<?`.
+    OpenTag,
+    /// What leaves it: `?>`.
+    CloseTag,
+    /// White space that stays on its line.
+    Whitespace,
+    /// White space holding at least one line break.
+    Newline,
+    /// `/* ... */`, a docblock too.
+    BlockComment,
+    /// `// ...` or `# ...`, without the line break that ends it.
+    LineComment,
+    /// `$name`.
+    Variable,
+    /// A name, with its namespace separators where the language has them.
+    Ident,
+    Number,
+    /// `'...'`, quotes included.
+    SingleQuoted,
+    /// `"..."`, quotes included.
+    DoubleQuoted,
+    /// PHP's `` `...` ``: a shell command spelled as syntax, and so no
+    /// string to anything that asks what a text runs.
+    Backtick,
+    /// A piece of a JavaScript template literal: from its backtick or the
+    /// `}` that ends an interpolation, to the `${` that opens the next
+    /// one or the closing backtick.
+    Template,
+    /// `<<<ID` to its closing `ID`: a string that interpolates.
+    Heredoc,
+    /// `<<<'ID'` to its closing `ID`: a string that does not.
+    Nowdoc,
+    /// A regular expression literal with its flags.
+    Regex,
+    /// An operator or a bracket, the longest the language has at that
+    /// place.
+    Punct,
+    /// A byte no token starts with.
+    Unknown,
+    /// Text the interpreter never reads as code: what follows PHP's
+    /// `__halt_compiler();`.
+    Dead,
+}
+
+/**
+One token: its kind and its bytes in the text. Offsets are `u32`, which
+halves what a token takes; a text they cannot address is not lexed at all
+(see [`Lexed`]).
+*/
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Token {
+    pub kind: Kind,
+    pub start: u32,
+    pub end: u32,
+}
+
+/**
+The tokens of one text, and what the lexer had to recover from.
+
+The tokens partition the text: they are in order, each starts where the
+one before it ended, and together they cover every byte. No input fails
+to lex: an unclosed string or comment runs to the end of the text
+(`unterminated`), a byte nothing starts with is a [`Kind::Unknown`] token
+(`unknown`), and the lexer goes on.
+
+The one text that is not partitioned is one longer than `u32::MAX` bytes:
+it gets a single [`Kind::Unknown`] token and no structure.
+*/
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Lexed {
+    pub tokens: Vec<Token>,
+    /// How many [`Kind::Unknown`] tokens there are.
+    pub unknown: u32,
+    /// A string, comment or heredoc ran to the end of the text, or an
+    /// interpolation's end could not be found: where the literals end is
+    /// then a guess, and the span lists below vouch for none of them.
+    pub unterminated: bool,
+    /// The whole text is code, from its first byte: a language that needs
+    /// no opening tag, or PHP's with no tag anywhere (as `eval` reads its
+    /// argument).
+    pub tagless: bool,
+    /// PHP only: the text reads differently on a host where the doubtful
+    /// openers open nothing. See `php::Tags`.
+    pub split: bool,
+}
+
+impl Kind {
+    /// What a reader of the code skips: a comment, or text that is never
+    /// run.
+    pub const fn is_comment(self) -> bool {
+        matches!(self, Kind::BlockComment | Kind::LineComment | Kind::Dead)
+    }
+
+    /**
+    A string that cannot be opened by accident. A quoted string is left
+    out on purpose: where every quote of a file is backslash-escaped, a
+    lexer reads most of the file as one long string, so "inside quotes"
+    is something one backslash can arrange. A heredoc needs a label of its
+    own and a line that holds nothing else.
+    */
+    pub const fn is_heredoc(self) -> bool {
+        matches!(self, Kind::Heredoc | Kind::Nowdoc)
+    }
+
+    /// A string literal of any spelling. [`Kind::Backtick`] is not one:
+    /// its body is the most executed text in the file.
+    pub const fn is_literal(self) -> bool {
+        matches!(
+            self,
+            Kind::SingleQuoted | Kind::DoubleQuoted | Kind::Template | Kind::Heredoc | Kind::Nowdoc
+        )
+    }
+
+    pub const fn is_space(self) -> bool {
+        matches!(self, Kind::Whitespace | Kind::Newline)
+    }
+
+    /// Something the interpreter reads as code: not space, not a comment,
+    /// not markup or the tags around the code.
+    pub const fn is_code(self) -> bool {
+        !(self.is_space()
+            || self.is_comment()
+            || matches!(self, Kind::Markup | Kind::OpenTag | Kind::CloseTag))
+    }
+
+    /// A token that would merge with a neighbour of the same sort if
+    /// nothing stood between them: `foo` and `bar`, `$a` and `1`.
+    pub const fn is_wordy(self) -> bool {
+        matches!(self, Kind::Variable | Kind::Ident | Kind::Number)
+    }
+}
+
+impl Token {
+    pub const fn new(kind: Kind, start: u32, end: u32) -> Self {
+        Self { kind, start, end }
+    }
+
+    pub const fn range(&self) -> Range<usize> {
+        self.start as usize..self.end as usize
+    }
+
+    pub const fn span(&self) -> Span {
+        (self.start as usize, self.end as usize)
+    }
+
+    pub const fn len(&self) -> usize {
+        (self.end - self.start) as usize
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.end == self.start
+    }
+
+    /// The token's bytes in `text`, the text it was lexed from; nothing
+    /// for any other.
+    pub fn of<'a>(&self, text: &'a [u8]) -> &'a [u8] {
+        text.get(self.range()).unwrap_or_default()
+    }
+
+    /// The token's text in `text`, the text it was lexed from; nothing for
+    /// any other.
+    pub fn text<'a>(&self, text: &'a str) -> &'a str {
+        text.get(self.range()).unwrap_or_default()
+    }
+}
+
+impl Lexed {
+    /// The one token of a text too long to address.
+    pub(crate) fn unaddressable() -> Self {
+        Self {
+            tokens: vec![Token::new(Kind::Unknown, 0, u32::MAX)],
+            unknown: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Whether `len` bytes are more than a token's offsets reach.
+    pub(crate) const fn too_long(len: usize) -> bool {
+        len > u32::MAX as usize
+    }
+
+    pub(crate) fn push(&mut self, kind: Kind, start: usize, end: usize) {
+        debug_assert!(end > start, "empty token");
+        self.tokens.push(Token::new(kind, start as u32, end as u32));
+    }
+
+    /**
+    The byte ranges that are run: from each opening tag to its closing
+    tag, to the text that is never read ([`Kind::Dead`]), or to the end.
+    The whole text, less a dead tail, where it needs no tag.
+    */
+    pub fn code_regions(&self) -> Vec<Span> {
+        let mut out: Vec<Span> = Vec::new();
+        let mut open: Option<usize> = self.tagless.then_some(0);
+        for t in &self.tokens {
+            match t.kind {
+                Kind::OpenTag if open.is_none() => open = Some(t.start as usize),
+                Kind::CloseTag => {
+                    if let Some(o) = open.take() {
+                        out.push((o, t.end as usize));
+                    }
+                }
+                /* a halt spelled with a `;` leaves no closing tag behind
+                   it: without this the region would run on over the data
+                   that follows */
+                Kind::Dead => {
+                    if let Some(o) = open.take() {
+                        out.push((o, t.start as usize));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let (Some(o), Some(last)) = (open, self.tokens.last()) {
+            out.push((o, last.end as usize));
+        }
+        out
+    }
+
+    /// Where the comments are, and the text that is never run.
+    pub fn comment_spans(&self) -> Vec<Span> {
+        self.tokens.iter().filter(|t| t.kind.is_comment()).map(Token::span).collect()
+    }
+
+    /**
+    Where the heredocs and nowdocs are ([`Kind::is_heredoc`]): the
+    literals a "not inside a string" may trust.
+
+    Empty when the lexer had to recover (`unterminated`). A heredoc whose
+    label never comes swallows the rest of the text, and a span the lexer
+    is not sure of must not be what silences a reader.
+    */
+    pub fn heredoc_spans(&self) -> Vec<Span> {
+        self.spans_of(Kind::is_heredoc)
+    }
+
+    /// Where every string literal is ([`Kind::is_literal`]). Empty when
+    /// the lexer had to recover, as [`Lexed::heredoc_spans`] is.
+    pub fn literal_spans(&self) -> Vec<Span> {
+        self.spans_of(Kind::is_literal)
+    }
+
+    fn spans_of(&self, want: fn(Kind) -> bool) -> Vec<Span> {
+        if self.unterminated {
+            return Vec::new();
+        }
+        self.tokens.iter().filter(|t| want(t.kind)).map(Token::span).collect()
+    }
+
+    /**
+    Whether a block comment sits between two code tokens on one line, with
+    or without spaces or further comments around it: `eval/**/(`,
+    `eval /* x */ (`, `a/**//**/b`.
+
+    That is the one placement a pattern over the text cannot see past (a
+    line comment runs to the end of its line, and what follows is on the
+    next, where `\s*` reaches), so it is the question to ask before paying
+    for a [`CodeView`](crate::CodeView): nearly every file has a comment,
+    few have one there.
+    */
+    pub fn has_inline_comment(&self) -> bool {
+        /* One pass: a code token, then a run of spaces and block comments
+           holding at least one comment, then a code token. Anything else
+           (a line break, markup, a tag, a line comment) ends the run.
+           Walking out from each comment in both directions instead reads
+           a run of them once per comment in it. */
+        let mut code_before = false;
+        let mut comment = false;
+        for t in &self.tokens {
+            match t.kind {
+                Kind::BlockComment => comment |= code_before,
+                Kind::Whitespace => {}
+                k if k.is_code() => {
+                    if comment {
+                        return true;
+                    }
+                    code_before = true;
+                }
+                _ => {
+                    code_before = false;
+                    comment = false;
+                }
+            }
+        }
+        false
+    }
+}
+
+/* ===== tests ===== */
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds_by_what_a_reader_asks() {
+        assert!(Kind::Dead.is_comment() && Kind::LineComment.is_comment() && !Kind::Markup.is_comment());
+        assert!(Kind::Nowdoc.is_heredoc() && Kind::Nowdoc.is_literal());
+        assert!(Kind::Template.is_literal() && !Kind::Template.is_heredoc());
+        assert!(!Kind::Backtick.is_literal() && Kind::Backtick.is_code());
+        assert!(!Kind::OpenTag.is_code() && !Kind::Newline.is_code() && Kind::Regex.is_code());
+        assert!(Kind::Number.is_wordy() && !Kind::Punct.is_wordy());
+        assert_eq!(Kind::BlockComment.to_string(), "block_comment");
+    }
+
+    #[test]
+    fn a_token_reads_its_own_text_only() {
+        let t = Token::new(Kind::Ident, 2, 5);
+        assert_eq!((t.len(), t.is_empty(), t.range(), t.span()), (3, false, 2..5, (2, 5)));
+        assert_eq!(t.text("a bcd e"), "bcd");
+        assert_eq!(t.of(b"a bcd e"), b"bcd");
+        // another text: out of range, or inside a character
+        assert_eq!(t.text("ab"), "");
+        assert_eq!(t.text("aéé"), "");
+        assert_eq!(t.of(b"ab"), b"");
+    }
+
+    #[test]
+    fn regions_and_spans() {
+        let token = |kind, start, end| Token::new(kind, start, end);
+        let lexed = Lexed {
+            tokens: vec![
+                token(Kind::Markup, 0, 3),
+                token(Kind::OpenTag, 3, 8),
+                token(Kind::BlockComment, 8, 12),
+                token(Kind::SingleQuoted, 12, 15),
+                token(Kind::CloseTag, 15, 17),
+                token(Kind::Markup, 17, 20),
+                token(Kind::OpenTag, 20, 22),
+                token(Kind::Nowdoc, 22, 30),
+                token(Kind::Dead, 30, 40),
+            ],
+            ..Lexed::default()
+        };
+        assert_eq!(lexed.code_regions(), [(3, 17), (20, 30)]);
+        assert_eq!(lexed.comment_spans(), [(8, 12), (30, 40)]);
+        assert_eq!(lexed.literal_spans(), [(12, 15), (22, 30)]);
+        assert_eq!(lexed.heredoc_spans(), [(22, 30)]);
+        assert!(!lexed.has_inline_comment());
+        // a lexer that had to recover vouches for no literal
+        let unsure = Lexed { unterminated: true, ..lexed.clone() };
+        assert!(unsure.literal_spans().is_empty() && unsure.heredoc_spans().is_empty());
+        assert_eq!(unsure.comment_spans().len(), 2);
+        // without a tag the whole text is code
+        let tagless = Lexed { tokens: vec![token(Kind::Ident, 0, 4)], tagless: true, ..Lexed::default() };
+        assert_eq!(tagless.code_regions(), [(0, 4)]);
+        assert_eq!(Lexed::unaddressable().unknown, 1);
+        assert!(Lexed::too_long(u32::MAX as usize + 1) && !Lexed::too_long(u32::MAX as usize));
+    }
+}

@@ -1,0 +1,49 @@
+// Copyright (c) 2026 Mikko Tanner. All rights reserved.
+
+/*!
+minilex: lossless lexers for source text that may have been written to
+be misread.
+
+A lexer here gives every byte of its input to exactly one [`Token`], in
+order, and never fails: a string or a comment that does not close runs
+to the end of the text, a byte nothing starts with is a token of its own,
+and both are counted in the [`Lexed`] that comes back. A file that its
+interpreter would refuse is still a file somebody may have written to be
+refused by the reader.
+
+The frame is one for every language:
+
+- [`Kind`] is what a token is, [`Token`] where it is, [`Lexed`] the
+  tokens of a text with its comments, strings and code as lists of
+  spans.
+- [`CodeView`] is the text with its comments removed and the way back to
+  the original offsets: what a pattern must also be run over when a
+  comment between two tokens would hide them from it.
+- [`Lang`] is what a file is written in, by its name.
+
+Each language is a module behind a feature of its name, and none is on
+by default:
+
+- `php`: PHP inside its markup, with its two readings of the doubtful
+  opening tags, heredocs, interpolation read as code, and the text after
+  `__halt_compiler();`.
+
+Input is bytes: a `&str`, or what was read of a file that may not be
+UTF-8. Every delimiter is ASCII, so in UTF-8 text a token starts and
+ends between characters.
+*/
+
+// with no language built in, nothing calls what the lexers share
+#![cfg_attr(not(feature = "php"), allow(dead_code))]
+
+mod lang;
+mod scan;
+mod token;
+mod view;
+
+#[cfg(feature = "php")]
+pub mod php;
+
+pub use lang::Lang;
+pub use token::{Kind, Lexed, Span, Token};
+pub use view::CodeView;
