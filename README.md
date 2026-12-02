@@ -37,6 +37,12 @@ The frame is one for every language, and each language is a feature:
   heredoc's body less its closing indentation, and the one escape a
   heredoc reads differently. `parts` splits a string that interpolates
   plain variables into its texts and names.
+- **PHP's other formats**: `php::words` says which names are keywords,
+  constants or casts; `php::serialize` reads the `serialize()` format
+  into values, or only checks that bytes are one value and nothing else
+  (`is_serialized`), without a panic, a deep recursion or a large
+  allocation in reach of the input; `php::path` is `dirname()` and a
+  concatenated path tidied.
 
 Input is bytes: a `&str`, or what was read of a file that may not be
 UTF-8. Every delimiter is ASCII, so in UTF-8 text a token starts and
@@ -84,7 +90,7 @@ features = ["php"]
 | Feature | Gives | Depends on |
 |---|---|---|
 | (always) | `Token`, `Kind`, `Lexed`, `CodeView`, `Lang` | memchr, strum |
-| `php` | `php::lex`, `lex_as`, `Tags`, `has_script_tag`, `braced_code_end`; `php::strings` | |
+| `php` | `php::lex`, `lex_as`, `Tags`, `has_script_tag`, `braced_code_end`; `php::strings`, `words`, `serialize`, `path` | |
 
 ## Version History
 

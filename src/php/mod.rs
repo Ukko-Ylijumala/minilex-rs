@@ -35,9 +35,15 @@ Beside the lexer:
 
 - [`strings`]: what a string token holds, escapes read, and the pieces
   of one that interpolates.
+- [`words`]: which names are keywords, constants or casts.
+- [`serialize`]: the `serialize()` format, read or only checked.
+- [`path`]: `dirname()` and a concatenated path, as PHP has them.
 */
 
 mod lexer;
+pub mod path;
+pub mod serialize;
 pub mod strings;
+pub mod words;
 
 pub use lexer::{Tags, braced_code_end, has_script_tag, lex, lex_as};
