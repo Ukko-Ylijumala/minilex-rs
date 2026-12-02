@@ -23,8 +23,9 @@ The frame is one for every language, and each language is a feature:
   that asks for one thing near another; the view is what such a pattern
   is also run over, and `CodeView::to_raw` places a hit in the file.
   `Lexed::has_inline_comment` says whether a text needs one at all.
-- **The language of a file.** `Lang::of` by its name, `Lang::lex` to
-  read it with the lexer built in for it.
+- **The language of a file.** `Lang::of` by its name, `Lang::of_shebang`
+  by the interpreter its first line asks for, `Lang::lex` to read it
+  with the lexer built in for it.
 - **PHP** (feature `php`): `php::lex`. Markup and code, with the script
   element PHP 5 took; the two readings of a file whose opening tags are
   doubtful (`Lexed::split`, `php::Tags`); comments ended by a line break

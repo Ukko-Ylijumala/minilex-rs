@@ -19,7 +19,8 @@ The frame is one for every language:
 - [`CodeView`] is the text with its comments removed and the way back to
   the original offsets: what a pattern must also be run over when a
   comment between two tokens would hide them from it.
-- [`Lang`] is what a file is written in, by its name.
+- [`Lang`] is what a file is written in, by its name or by the
+  interpreter its first line asks for.
 
 Each language is a module behind a feature of its name, and none is on
 by default:
