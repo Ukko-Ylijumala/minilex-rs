@@ -115,8 +115,8 @@ assert!(module.tokens.iter().any(|t| t.kind == Kind::Ident && t.text(src) == "ev
 ```toml
 [dependencies.minilex]
 git = "https://github.com/Ukko-Ylijumala/minilex-rs"
-version = "0.1.1"
-features = ["php"]
+version = "0.1.2"
+features = ["php", "js"]
 ```
 
 | Feature | Gives | Depends on |
@@ -127,6 +127,9 @@ features = ["php"]
 
 ## Version History
 
+- 0.1.2: `js::lex`, the JavaScript lexer; `Lexed::code_view_bytes`, a
+  code view of a file that is not UTF-8. Needs Rust 1.88, as the
+  earlier versions did without saying so
 - 0.1.1: `php::strings`, `php::words`, `php::serialize` and
   `php::path`: what zoner-malware-scan, wp-meta, wp-scanner and minitui
   each had of PHP's strings, keywords and formats, as bytes
