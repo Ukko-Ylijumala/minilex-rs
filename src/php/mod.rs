@@ -30,8 +30,14 @@ token.
   git conflict marker (`<<<<<<< HEAD`) is not a heredoc.
 
 A name is [`Kind::Ident`](crate::Kind::Ident) whatever it names.
+
+Beside the lexer:
+
+- [`strings`]: what a string token holds, escapes read, and the pieces
+  of one that interpolates.
 */
 
 mod lexer;
+pub mod strings;
 
 pub use lexer::{Tags, braced_code_end, has_script_tag, lex, lex_as};

@@ -26,7 +26,7 @@ by default:
 
 - `php`: PHP inside its markup, with its two readings of the doubtful
   opening tags, heredocs, interpolation read as code, and the text after
-  `__halt_compiler();`.
+  `__halt_compiler();`. With it, what PHP's string literals hold.
 
 Input is bytes: a `&str`, or what was read of a file that may not be
 UTF-8. Every delimiter is ASCII, so in UTF-8 text a token starts and

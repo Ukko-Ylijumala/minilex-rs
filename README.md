@@ -31,6 +31,12 @@ The frame is one for every language, and each language is a feature:
   `${...}` read as the code they are; heredoc and nowdoc with PHP 7.3's
   indented closing; a git conflict marker that is no heredoc; and the
   text after `__halt_compiler();`, which never runs.
+- **PHP strings** (`php::strings`): what a string token holds, as the
+  bytes PHP would have. `value` for any spelling, or `None` for one
+  that interpolates; every escape of a double-quoted string, a
+  heredoc's body less its closing indentation, and the one escape a
+  heredoc reads differently. `parts` splits a string that interpolates
+  plain variables into its texts and names.
 
 Input is bytes: a `&str`, or what was read of a file that may not be
 UTF-8. Every delimiter is ASCII, so in UTF-8 text a token starts and
@@ -78,7 +84,7 @@ features = ["php"]
 | Feature | Gives | Depends on |
 |---|---|---|
 | (always) | `Token`, `Kind`, `Lexed`, `CodeView`, `Lang` | memchr, strum |
-| `php` | `php::lex`, `lex_as`, `Tags`, `has_script_tag`, `braced_code_end` | |
+| `php` | `php::lex`, `lex_as`, `Tags`, `has_script_tag`, `braced_code_end`; `php::strings` | |
 
 ## Version History
 
