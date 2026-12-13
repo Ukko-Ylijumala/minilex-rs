@@ -58,6 +58,11 @@ const BYTES_PER_TOKEN: usize = 6;
 /// for ([`braced_code_end`]): an expression, never a page.
 const MAX_INTERPOLATION: usize = 1024;
 
+/// How deep interpolations are followed into the strings inside them
+/// (`"{$a["{$b}"]}"` is two deep): past this the literal is read on as
+/// plain text and counted as cut.
+const MAX_NESTING: u32 = 8;
+
 /* ===== types ===== */
 
 /**
@@ -276,7 +281,7 @@ impl Lexer<'_> {
         let mut cut = false;
         if rest.starts_with(HEREDOC)
             && !in_conflict_marker(b, i)
-            && let Some((end, nowdoc)) = heredoc_end(b, i, &mut cut)
+            && let Some((end, nowdoc)) = heredoc_end(b, i, 0, &mut cut)
         {
             self.out.unterminated |= end >= n || cut;
             let end = end.max(i + HEREDOC.len());
@@ -562,7 +567,7 @@ closes runs to the end of the text, which is the safe direction: more of
 a file counted as a literal hides nothing from a reader of the code,
 because a literal is not where code runs.
 */
-fn heredoc_end(b: &[u8], at: usize, cut: &mut bool) -> Option<(usize, bool)> {
+fn heredoc_end(b: &[u8], at: usize, nested: u32, cut: &mut bool) -> Option<(usize, bool)> {
     let n = b.len();
     let mut k = at + HEREDOC.len();
     while matches!(b.get(k), Some(b' ' | b'\t')) {
@@ -627,8 +632,13 @@ fn heredoc_end(b: &[u8], at: usize, cut: &mut bool) -> Option<(usize, bool)> {
                     j += 1;
                     continue;
                 };
-                match braced_code_end(b, open) {
+                match interpolation_end(b, open, nested) {
                     Some(end) => (inside, j) = (end, end),
+                    // inside an interpolation there is no reading on
+                    None if nested > 0 => {
+                        *cut = true;
+                        return Some((n, nowdoc));
+                    }
                     None => {
                         *cut = true;
                         j += 1;
@@ -657,7 +667,7 @@ so is `"{${system($_GET["c"])}}"`, the trick that runs a call inside a
 string.
 */
 fn quoted_end(b: &[u8], from: usize, q: u8, cut: &mut bool) -> Option<usize> {
-    scan_quoted(b, from, q, q != b'\'', cut)
+    scan_quoted(b, from, q, q != b'\'', 0, cut)
 }
 
 /**
@@ -667,20 +677,27 @@ found for it ([`braced_code_end`]): the literal is then read on as plain
 text, and where it ends is a guess. A quote inside the code the scan
 could not follow ends it early, and string and code are out of step from
 there on.
+
+`nested` is how many interpolations the literal stands inside. One that
+stands in the text itself (0) is read on as plain text behind an
+interpolation that has no end; one inside an interpolation has no end
+itself then, and with it the interpolations around it have none.
 */
-fn scan_quoted(b: &[u8], from: usize, q: u8, interpolates: bool, cut: &mut bool) -> Option<usize> {
+fn scan_quoted(b: &[u8], from: usize, q: u8, interpolates: bool, nested: u32, cut: &mut bool) -> Option<usize> {
     let mut i = from + 1;
     while i < b.len() {
         match b[i] {
             b'\\' => i += 2,
             c if c == q => return Some(i + 1),
             b'{' | b'$' if interpolates => match opens_braces(b, i) {
-                Some(open) => {
-                    i = braced_code_end(b, open).unwrap_or_else(|| {
+                Some(open) => match interpolation_end(b, open, nested) {
+                    Some(end) => i = end,
+                    None if nested > 0 => return None,
+                    None => {
                         *cut = true;
-                        i + 1
-                    });
-                }
+                        i += 1;
+                    }
+                },
                 None => i += 1,
             },
             _ => i += 1,
@@ -690,11 +707,24 @@ fn scan_quoted(b: &[u8], from: usize, q: u8, interpolates: bool, cut: &mut bool)
 }
 
 /**
+Where the interpolation whose `{` is at `open` ends, for a literal that
+stands inside `nested` others: [`braced_code_end`] for one in the text
+itself, each with a window of its own; inside an interpolation the rest
+of the window that one was given, and nothing past [`MAX_NESTING`].
+*/
+fn interpolation_end(b: &[u8], open: usize, nested: u32) -> Option<usize> {
+    match nested {
+        0 => braced_code_end(b, open),
+        1..MAX_NESTING => braces_end(b, open, nested + 1),
+        _ => None,
+    }
+}
+
+/**
 Just past the `}` that closes the `{` at `open`, what lies between read as
-code: nested braces counted, quoted literals and comments stepped over
-whole, line ends crossed. This is how far an interpolation (`{$...}`,
-`${...}`) reaches in a double-quoted string, a backtick string or a
-heredoc.
+code: nested braces counted, literals and comments stepped over whole,
+line ends crossed. This is how far an interpolation (`{$...}`, `${...}`)
+reaches in a double-quoted string, a backtick string or a heredoc.
 
 `None` when `open` is no `{`, when nothing closes it within a kilobyte, or
 when a `;` comes first: an interpolated expression never holds a
@@ -705,13 +735,24 @@ from each of the thousands of places it occurs.
 The inside of an interpolation is code to PHP in full: `"{$a[` newline
 `'"']}"` and `"{$a[/*"*/0]}"` are each one literal, and a scan that stops
 at a line end or takes the quote in the comment for a string ends the
-literal at a quote inside the code.
+literal at a quote inside the code. A string in there interpolates in
+turn (`"{$a["{$b["x"]}"]}"`) and a heredoc has its body, down to the
+closing label; each is read as what it is, inside the same kilobyte, and
+one whose end is not found there leaves the whole interpolation without
+one.
 */
 pub fn braced_code_end(b: &[u8], open: usize) -> Option<usize> {
     if b.get(open) != Some(&b'{') {
         return None;
     }
     let b = &b[..b.len().min(open.saturating_add(MAX_INTERPOLATION))];
+    braces_end(b, open, 1)
+}
+
+/// [`braced_code_end`] in the window `b` ends with, for the `{` at
+/// `open`, which stands `nested` interpolations deep (1 for one in a
+/// literal of the text itself).
+fn braces_end(b: &[u8], open: usize, nested: u32) -> Option<usize> {
     let mut depth = 0usize;
     let mut i = open;
     while i < b.len() {
@@ -723,13 +764,27 @@ pub fn braced_code_end(b: &[u8], open: usize) -> Option<usize> {
                     return Some(i + 1);
                 }
             }
-            /* a string inside the expression is stepped over as plain
-               text: one that interpolated in turn would start another
-               scan from every `{$` it holds, and a failed one would be
-               tried again at the next */
+            /* a string inside the expression is PHP's in full: one that
+               interpolates is read through its own `{$...}`, or its
+               quotes and braces are counted where PHP has text. One
+               whose end is not found ends the search here, so no later
+               opener of it is tried again from this one. */
             q @ (b'\'' | b'"' | b'`') => {
-                i = scan_quoted(b, i, q, false, &mut false)?;
+                i = scan_quoted(b, i, q, q != b'\'', nested, &mut false)?;
                 continue;
+            }
+            /* and so is a heredoc, whose body holds what it likes down
+               to its label; one that does not close inside the window
+               is not followed */
+            b'<' if b[i..].starts_with(HEREDOC) => {
+                let mut cut = false;
+                if let Some((end, _)) = heredoc_end(b, i, nested, &mut cut) {
+                    if cut || end >= b.len() {
+                        return None;
+                    }
+                    i = end;
+                    continue;
+                }
             }
             // a comment is code's too, and a quote inside one opens nothing
             b'/' if b[i..].starts_with(BLOCK_OPEN) => {
@@ -1365,6 +1420,42 @@ mod tests {
         let v = lex(&src);
         assert!(v.unterminated, "a cut interpolation is not a trusted partition");
         assert!(v.literal_spans().is_empty());
+    }
+
+    /**
+    A string inside an interpolation interpolates in turn, and a heredoc
+    there has a body: the quotes, braces and comment openers PHP has
+    inside them as text count for nothing. Stepped over as plain text to
+    the next quote, the outer literal ends in the wrong place and takes
+    the statements behind it along. (PHP 8.3 runs the `system` of each.)
+    */
+    #[test]
+    fn a_literal_inside_an_interpolation_is_read_as_one() {
+        let call = |src: &str| kinds(src).contains(&(Kind::Ident, "system"));
+        for src in [
+            "<?php $s = \"{$a[\"{$b[\"/*\"]}\"]}\"; system($_GET[0]); $x = \"*/ }\";",
+            "<?php $s = `{$a[\"{$b['`']}\"]}`; system($_GET[0]); $x = '`';",
+            "<?php $x = [\"{$a[<<<X\n\"\nX]}\" . system($_GET[0])];\n$y = \"\"; // \"",
+            "<?php $x = [\"{$a[<<<'X'\n{$ \"\nX]}\" . system($_GET[0])];\n$y = \"\"; // \"",
+            // in a heredoc: the inner one's label line does not end the outer
+            "<?php $s = <<<X\n{$a[<<<X\n /*\nX]}\nX;\nsystem($_GET[0]); /* */",
+        ] {
+            let v = check_partition(src);
+            assert!(call(src), "the call is code: {src}\n{:?}", kinds(src));
+            assert!(!v.unterminated, "{src}");
+        }
+        /* what has no end inside the window, or is deeper than is
+           followed, leaves the literal a guess and says so */
+        let deep = "\"{$a[".repeat(MAX_NESTING as usize + 2);
+        let pad = "0+".repeat(600);
+        for src in [
+            format!("<?php $s = {deep}; system($_GET[0]);"),
+            format!("<?php $s = \"{{$a[\"{pad}\"]}}\"; system($_GET[0]);"),
+            format!("<?php $s = \"{{$a[<<<X\n{pad}\nX]}}\"; system($_GET[0]);"),
+            "<?php $s = \"{$a[\"{$b; \"]}\"; system($_GET[0]);".to_owned(),
+        ] {
+            assert!(check_partition(&src).unterminated, "{src}");
+        }
     }
 
     /**
