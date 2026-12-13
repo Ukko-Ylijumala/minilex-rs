@@ -45,6 +45,11 @@ is encoded in (an `@charset`, a header) is not looked at; every
 delimiter is ASCII, so any encoding that keeps ASCII in place lexes the
 same.
 
+UTF-16 does not. A sheet that starts with its byte order mark, or
+without one with a character of which one byte is a NUL, is lexed as
+the bytes it is, and [`Lexed::transcoded`](crate::Lexed::transcoded)
+says that the browser reads another text: decode it, and lex that.
+
 ## Where two engines differ
 
 An unquoted address with white space inside it is refused by every

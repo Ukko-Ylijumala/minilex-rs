@@ -30,6 +30,10 @@ static CDC: &[u8] = b"-->";
 /// unquoted.
 static URL: &[u8] = b"url";
 
+/// The byte order marks of UTF-16, little and big end first: a browser
+/// decodes what follows one as UTF-16 whatever else is declared.
+static BOM_UTF16: [&[u8]; 2] = [b"\xff\xfe", b"\xfe\xff"];
+
 /// How many hex digits an escape reads at most.
 pub(crate) const ESCAPE_DIGITS: usize = 6;
 
@@ -64,7 +68,7 @@ pub fn lex(text: impl AsRef<[u8]>) -> Lexed {
     if Lexed::too_long(b.len()) {
         return Lexed::unaddressable();
     }
-    let mut out = Lexed { tagless: true, ..Lexed::default() };
+    let mut out = Lexed { tagless: true, transcoded: is_utf16(b), ..Lexed::default() };
     out.reserve(b.len() / BYTES_PER_TOKEN);
     let mut at = 0;
     if b.starts_with(BOM) {
@@ -75,6 +79,19 @@ pub fn lex(text: impl AsRef<[u8]>) -> Lexed {
         at = token(b, at, &mut out);
     }
     out
+}
+
+/**
+Whether `b` is UTF-16 to a browser: by its byte order mark, which wins
+over every header and `@charset`, or without one by its first character,
+which in a style sheet is ASCII and so one NUL and one byte that is
+none. Its bytes are lexed all the same, and every second one is part of
+a name; a sheet can be written whose first character opens a comment
+here (the two bytes of U+2A2F are a slash and a star) that nothing in
+the text the browser reads closes.
+*/
+fn is_utf16(b: &[u8]) -> bool {
+    BOM_UTF16.iter().any(|bom| b.starts_with(bom)) || matches!(b, [0, c, ..] | [c, 0, ..] if *c != 0)
 }
 
 /// The one token at `i`, pushed; where the next one starts.
@@ -580,6 +597,29 @@ mod tests {
         use Kind as K;
         assert_eq!(code("\u{feff}a{}")[0], (K::Ident, "a"));
         assert_eq!(code("a\u{feff}{}")[0], (K::Ident, "a\u{feff}"));
+    }
+
+    /// A sheet in UTF-16 is lexed as the bytes it is, and says so: its
+    /// names are unreadable, and its comments need not be the browser's.
+    #[test]
+    fn utf16_is_not_the_text_a_browser_reads() {
+        let utf16 = |text: &str, little: bool| -> Vec<u8> {
+            let unit = |u: u16| if little { u.to_le_bytes() } else { u.to_be_bytes() };
+            text.encode_utf16().flat_map(unit).collect()
+        };
+        // one comment to the lexer, a rule the browser applies inside it
+        let hidden = "\u{feff}\u{2a2f}{}a{background:url(//x/y)}\u{2f2a}{}";
+        let v = lex(utf16(hidden, true));
+        assert!(v.transcoded && v.comment_spans() == [(2, 58)]);
+        assert!(v.literal_spans().is_empty());
+        for little in [true, false] {
+            assert!(lex(utf16("\u{feff}@import 'a';", little)).transcoded);
+            assert!(lex(utf16("@import 'a';", little)).transcoded, "no mark, and a NUL in the first character");
+        }
+        for src in ["a{}", "\u{feff}a{}", "", "a", "\0", "\0\0a"] {
+            assert!(!lex(src).transcoded, "{src:?}");
+        }
+        assert!(!lex(b"\xff").transcoded && !lex(b"\xfe\xfea").transcoded);
     }
 
     /// No input takes more than a pass: every scan here ends where its
