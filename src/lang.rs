@@ -18,6 +18,11 @@ static SHEBANG: &[u8] = b"#!";
 static ENV: &[u8] = b"env";
 /// How much of a first line is read for its interpreter: what the kernel
 /// reads of one.
+/// The long spelling of `env -S`, with its value behind a `=`.
+static ENV_SPLIT: &[u8] = b"--split-string";
+/// The short options of `env` that take a value: `-S` the line to split,
+/// the others a word that is no program.
+static ENV_VALUED: &[u8] = b"SuCa";
 const SHEBANG_MAX: usize = 256;
 
 /**
@@ -131,9 +136,7 @@ impl Lang {
         let mut words = line.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty());
         let mut program = words.next().map(base_name).unwrap_or_default();
         if program == ENV {
-            // past its options and the variables it sets
-            let run = words.find(|w| !w.starts_with(b"-") && !w.contains(&b'='));
-            program = run.map(base_name).unwrap_or_default();
+            program = base_name(env_program(words));
         }
         let letters = program.iter().take_while(|c| c.is_ascii_alphabetic()).count();
         let known = str::from_utf8(&program[..letters]).ok().and_then(|stem| Interpreter::from_str(stem).ok());
@@ -168,6 +171,48 @@ impl Lang {
             }
         }
     }
+}
+
+/**
+The program `env` is asked to run, from the words behind its own name:
+past its options and the variables it sets. The kernel hands `env` the
+rest of the line as one argument, which only `-S` has it split again, so
+the value of `-S` is read as `env` splits it: glued to the option or not,
+and with the quotes it takes off.
+*/
+fn env_program<'a>(mut words: impl Iterator<Item = &'a [u8]>) -> &'a [u8] {
+    while let Some(word) = words.next() {
+        let mut word = unquoted(word);
+        if let Some(value) = word.strip_prefix(ENV_SPLIT) {
+            word = value.strip_prefix(b"=").unwrap_or(value);
+        } else if word.starts_with(b"--") {
+            if matches!(word, b"--unset" | b"--chdir" | b"--argv0") {
+                words.next();
+            }
+            continue;
+        } else if let Some(cluster) = word.strip_prefix(b"-") {
+            // a cluster of short options ends at the first that takes a value
+            let Some(at) = cluster.iter().position(|c| ENV_VALUED.contains(c)) else { continue };
+            let value = &cluster[at + 1..];
+            if cluster[at] != b'S' {
+                if value.is_empty() {
+                    words.next();
+                }
+                continue;
+            }
+            word = value;
+        }
+        let word = unquoted(word);
+        if !(word.is_empty() || word.starts_with(b"-") || word.contains(&b'=')) {
+            return word;
+        }
+    }
+    b""
+}
+
+/// `word` less the quote it opens with: what `env -S` reads of `"python3"`.
+fn unquoted(word: &[u8]) -> &[u8] {
+    word.strip_prefix(b"\"").or_else(|| word.strip_prefix(b"'")).unwrap_or(word)
 }
 
 /// What stands behind the last `/` of `path`.
@@ -219,6 +264,16 @@ mod tests {
             ("#!/usr/bin/env python\n", Lang::Py),
             ("#!/usr/bin/env -S python3 -u\n", Lang::Py),
             ("#!/usr/bin/env -i PATH=/bin pypy3\n", Lang::Py),
+            ("#!/usr/bin/env -Spython3\n", Lang::Py),
+            ("#!/usr/bin/env -S\"python3\"\n", Lang::Py),
+            ("#!/usr/bin/env -S 'python3' -u\n", Lang::Py),
+            ("#!/usr/bin/env -S -u FOO python3\n", Lang::Py),
+            ("#!/usr/bin/env -iS perl -w\n", Lang::Perl),
+            ("#!/usr/bin/env --split-string=python3\n", Lang::Py),
+            ("#!/usr/bin/env --split-string node --flag\n", Lang::Js),
+            ("#!/usr/bin/env -C /tmp --unset FOO php\n", Lang::Php),
+            ("#!/usr/bin/env -u python3\n", Lang::Plain),
+            ("#!/usr/bin/env -\n", Lang::Plain),
             ("#!/usr/bin/perl -w\n", Lang::Perl),
             ("#!/usr/bin/perl5.38.2\n", Lang::Perl),
             ("#!/usr/bin/php-cgi\n<?php", Lang::Php),
