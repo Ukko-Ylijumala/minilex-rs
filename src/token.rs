@@ -138,6 +138,11 @@ pub struct Lexed {
     /// there the flag is all there is, and the module's docs say which
     /// reading was made.
     pub split: bool,
+    /// The bytes are not the text the interpreter reads: it decodes them
+    /// first (UTF-16, a declared codec that moves ASCII) or drops some
+    /// (a NUL in the way). The tokens are of the bytes as they stand, and
+    /// the span lists below vouch for no literal.
+    pub transcoded: bool,
 }
 
 impl Kind {
@@ -289,7 +294,8 @@ impl Lexed {
     Where the heredocs and nowdocs are ([`Kind::is_heredoc`]): the
     literals a "not inside a string" may trust.
 
-    Empty when the lexer had to recover (`unterminated`). A heredoc whose
+    Empty when the lexer had to recover (`unterminated`) or read bytes
+    that are not the interpreter's text (`transcoded`). A heredoc whose
     label never comes swallows the rest of the text, and a span the lexer
     is not sure of must not be what silences a reader.
     */
@@ -303,8 +309,14 @@ impl Lexed {
         self.spans_of(Kind::is_literal)
     }
 
+    /// Whether the literals are where the tokens say: not where the lexer
+    /// had to recover, nor where the bytes are not the text that is run.
+    pub(crate) const fn vouches(&self) -> bool {
+        !(self.unterminated || self.transcoded)
+    }
+
     fn spans_of(&self, want: fn(Kind) -> bool) -> Vec<Span> {
-        if self.unterminated {
+        if !self.vouches() {
             return Vec::new();
         }
         self.tokens.iter().filter(|t| want(t.kind)).map(Token::span).collect()
@@ -404,6 +416,9 @@ mod tests {
         let unsure = Lexed { unterminated: true, ..lexed.clone() };
         assert!(unsure.literal_spans().is_empty() && unsure.heredoc_spans().is_empty());
         assert_eq!(unsure.comment_spans().len(), 2);
+        // nor does one that read bytes the interpreter decodes first
+        let recoded = Lexed { transcoded: true, ..lexed.clone() };
+        assert!(recoded.literal_spans().is_empty() && recoded.heredoc_spans().is_empty());
         // without a tag the whole text is code
         let tagless = Lexed { tokens: vec![token(Kind::Ident, 0, 4)], tagless: true, ..Lexed::default() };
         assert_eq!(tagless.code_regions(), [(0, 4)]);

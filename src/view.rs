@@ -239,7 +239,7 @@ impl Lexed {
             S::push(&mut view.text, kept);
             let end = S::len(&view.text);
             // as the span lists do: a literal the lexer is not sure of bounds nothing
-            if !self.unterminated {
+            if self.vouches() {
                 if t.kind.is_heredoc() {
                     view.heredoc.push((at, end));
                 }
