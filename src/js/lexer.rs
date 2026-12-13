@@ -412,7 +412,13 @@ impl Lexer<'_> {
                 self.out.split |= matches!(last, Some(Lead::Yield | Lead::Await));
                 match self.regex_end(i) {
                     Some(end) => self.value(Kind::Regex, i, end),
-                    None => self.punct(i),
+                    /* an operator, so that the line goes on as code; and
+                       a recovery like an unclosed string's, since the
+                       engine refuses the text or `prev` was wrong */
+                    None => {
+                        self.out.unterminated = true;
+                        self.punct(i)
+                    }
                 }
             }
             _ if names => self.name(i),
@@ -1325,10 +1331,12 @@ mod tests {
         let src = "x = / 2 + 'str'\ny = 1 /re/";
         assert!(of_kind(src, K::Regex).is_empty());
         assert_eq!(of_kind(src, K::SingleQuoted), ["'str'"]);
-        for src in ["x = /a\\\n/", "x = /a\u{2028}/", "x = /[a/\n]/", "x = /"] {
+        assert!(lex(src).unterminated && lex(src).literal_spans().is_empty(), "and it is counted");
+        for src in ["x = /a\\\n/", "x = /a\u{2028}/", "x = /[a/\n]/", "x = /", "x = /abc\ny()"] {
             assert!(of_kind(src, K::Regex).is_empty(), "{src:?}");
-            check_partition(src, Goal::Script);
+            assert!(check_partition(src, Goal::Script).unterminated, "{src:?}");
         }
+        assert!(!lex("x = a / b\ny = /re/").unterminated);
     }
 
     /**

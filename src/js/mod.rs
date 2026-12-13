@@ -25,8 +25,9 @@ exactly one token.
   the language's own list, so the no-break space in `eval\u{a0}(x)` is
   not part of the name.
 - **Recovery.** A text an engine would refuse is still lexed. A string
-  cut by its line's end, a template or a comment that never closes: each
-  sets [`Lexed::unterminated`](crate::Lexed::unterminated).
+  cut by its line's end, a template or a comment that never closes, a
+  `/` where a regular expression starts with none to close it on its
+  line: each sets [`Lexed::unterminated`](crate::Lexed::unterminated).
 
 The whole text is code: [`Lexed::tagless`](crate::Lexed::tagless) is
 set, and there is no markup. A script inside an HTML page is the page's
@@ -81,7 +82,8 @@ to decode first:
   them.
 
 JSX and TypeScript's type syntax are not known here: such a file is
-lexed as the JavaScript it nearly is.
+lexed as the JavaScript it nearly is, and the `/` of a closing tag is
+then a regular expression that may not close.
 */
 
 mod lexer;
