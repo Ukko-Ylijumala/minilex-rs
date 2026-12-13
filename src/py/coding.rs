@@ -29,6 +29,12 @@ or white space, and it is `coding`, then `:` or `=`, then the name. The
 name is not looked up, and not normalised: `utf8`, `UTF-8` and `utf_8`
 are one codec to Python.
 
+A text with a NUL in it has no lines that every CPython agrees on (up to
+3.10 the rest of the NUL's line is dropped, and a later line moves up
+into reach), and this reads the lines as they stand: [`lex`](crate::py::lex)
+says of such a text that its bytes are not the program
+([`Lexed::transcoded`](crate::Lexed::transcoded)).
+
 ```
 use minilex::py::coding;
 

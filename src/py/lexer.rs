@@ -17,7 +17,7 @@ state, and is compared against it; where the two could differ, the
 choice here is CPython's and a test says which.
 */
 
-use memchr::memchr2;
+use memchr::{memchr, memchr2};
 
 use crate::scan::{BOM, ident_end, is_ident_start, line_break, whitespace};
 use crate::token::{Kind, Lexed};
@@ -100,7 +100,13 @@ pub fn lex(text: impl AsRef<[u8]>) -> Lexed {
     if Lexed::too_long(b.len()) {
         return Lexed::unaddressable();
     }
-    let mut lexer = Lexer { b, out: Lexed { tagless: true, ..Lexed::default() }, strings: Vec::new() };
+    /* No CPython reads a NUL as text. Up to 3.10 the line it stands in
+       ends at it for a script, and what is left of that line is gone
+       with its line break, so that the next line goes on where the NUL
+       stood; later ones refuse the file. Inside a string or a comment
+       nothing else would say so. */
+    let transcoded = memchr(0, b).is_some();
+    let mut lexer = Lexer { b, out: Lexed { tagless: true, transcoded, ..Lexed::default() }, strings: Vec::new() };
     lexer.out.reserve(b.len() / BYTES_PER_TOKEN);
     lexer.run()
 }
@@ -650,6 +656,21 @@ mod tests {
         // code after a string cut by its line is code
         let src = "x = f'abc{y}\nevil()";
         assert!(of_kind(src, Kind::Ident).contains(&"evil"));
+    }
+
+    /// A NUL is no text to any CPython, and the older ones drop the rest
+    /// of its line with the line break: the next line goes on in it.
+    #[test]
+    fn a_nul_says_the_bytes_are_not_the_program() {
+        // 2.7 to 3.10 read `s = '#'; evil()`
+        let src = "s = '\0'\n#'; evil()\n";
+        let v = check_partition(src);
+        assert_eq!((v.unknown, v.unterminated, v.transcoded), (0, false, true));
+        assert!(v.literal_spans().is_empty(), "no literal is vouched for");
+        assert!(lex("# \0\nx = 1\n").transcoded);
+        let v = lex("x = \0 1");
+        assert!(v.transcoded && v.unknown == 1);
+        assert!(!lex("s = '\\0'\n").transcoded);
     }
 
     #[test]

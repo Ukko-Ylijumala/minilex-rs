@@ -55,6 +55,13 @@ not change.
 
 ## What a lexer cannot know
 
+- **A NUL.** No CPython reads one as text: 3.11 and later refuse the
+  file, and for a script the older ones end the line at it and drop
+  what is left of that line with its line break, so that
+  `s = '\0'` and a next line of `#'; run()` are one line that runs. A
+  text with a NUL anywhere sets
+  [`Lexed::transcoded`](crate::Lexed::transcoded), and no literal of it
+  is vouched for.
 - **The encoding.** Python decodes a file before it reads it, by the
   declaration [`coding`] finds. With a codec that keeps ASCII in place
   the tokens are where they are here; with one that does not, the bytes
