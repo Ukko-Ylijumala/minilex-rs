@@ -38,7 +38,7 @@ use std::mem;
 use std::str::{self, FromStr};
 
 use memchr::memmem;
-use memchr::{memchr, memchr2, memchr3};
+use memchr::{memchr, memchr2, memchr3, memrchr};
 use strum::EnumString;
 
 use super::words::{Class, Keyword, Operand};
@@ -48,6 +48,10 @@ use crate::token::{Kind, Lexed, Span, Token};
 /* ===== consts and statics ===== */
 
 static FAT_COMMA: &[u8] = b"=>";
+/// What a heredoc is named behind.
+static HEREDOC: &[u8] = b"<<";
+/// What opens code in a literal that interpolates.
+static INTERPOLATED: [&[u8]; 2] = [b"@{", b"${"];
 static PACKAGE_SEP: &[u8] = b"::";
 /// What a line starts with to end the documentation above it, when no
 /// letter follows.
@@ -1344,6 +1348,7 @@ impl<'a> Lexer<'a> {
             return Some(self.emit(Kind::Punct, i, close + 1));
         }
         let end = self.delimited(i).unwrap_or_else(|| self.unclosed());
+        self.interpolation(i, end);
         Some(self.emit(Kind::DoubleQuoted, i, end))
     }
 
@@ -1414,6 +1419,9 @@ impl<'a> Lexer<'a> {
         };
         let end = self.delimited(i).unwrap_or_else(|| self.unclosed());
         self.expect = Expect::Operator;
+        if kind != Kind::SingleQuoted {
+            self.interpolation(i, end);
+        }
         self.emit(kind, i, end)
     }
 
@@ -1466,12 +1474,64 @@ impl<'a> Lexer<'a> {
             && let Some((from, to, delim)) = replacement
             && self.is_code(from, to, &delim)
         {
+            self.interpolation(start, from);
             self.emit(kind, start, from);
             self.code(from, to);
             self.expect = Expect::Operator;
             return self.emit(kind, to, end);
         }
+        if kind != Kind::SingleQuoted && !matches!(op, K::Tr | K::Y) && delim.open != b"'" {
+            self.interpolation(start, end);
+        }
         self.emit(kind, start, end)
+    }
+
+    /**
+    Looks in the interpolating literal `start..end` for a heredoc named
+    in code it interpolates (`"@{[ <<A ]}"`, `"${\ <<A}"`) with no line
+    of the literal left behind the name. perl takes the body of such a
+    one from the lines behind the literal's last, and what the lexer
+    reads there as code is not what perl runs: the walk goes on, and
+    `unterminated` says that it is a guess from here.
+
+    What a literal interpolates is not lexed, so this is a look at its
+    bytes: a `<<` and what can start a heredoc's name, behind a `@{` or
+    a `${`.
+    */
+    fn interpolation(&mut self, start: usize, end: usize) {
+        let text = &self.b[start..end];
+        // only on the literal's last line is no line of it left for a body
+        let last_line = memrchr(b'\n', text).map_or(0, |at| at + 1);
+        if memmem::find(&text[last_line..], HEREDOC).is_none() {
+            return;
+        }
+        let Some(code) = INTERPOLATED.iter().filter_map(|open| memmem::find(text, open)).min() else { return };
+        // a name glued to the `<<` or its `~`, or a quoted one behind blanks
+        let named = |at: usize| {
+            let at = at + usize::from(text.get(at) == Some(&b'~'));
+            let glued = text.get(at).copied().unwrap_or(0);
+            let quote = text[at.min(text.len())..].iter().find(|c| !matches!(c, b' ' | b'\t'));
+            glued == b'\\' || is_ident_char(glued) || matches!(quote, Some(b'"' | b'\'' | b'`'))
+        };
+        // how many braces the interpolated code has open
+        let mut depth = 0u32;
+        let mut at = code;
+        while at < text.len() {
+            match text[at] {
+                b'@' | b'$' if depth == 0 && text.get(at + 1) == Some(&b'{') => {
+                    depth = 1;
+                    at += 1;
+                }
+                b'{' if depth > 0 => depth += 1,
+                b'}' if depth > 0 => depth -= 1,
+                b'<' if depth > 0 && at >= last_line && text[at..].starts_with(HEREDOC) && named(at + HEREDOC.len()) => {
+                    self.out.unterminated = true;
+                    return;
+                }
+                _ => {}
+            }
+            at += 1;
+        }
     }
 
     /**
@@ -3479,6 +3539,31 @@ mod tests {
         // a byte that is no character has one reading
         assert!(!lex(b"q\xff#\xff; 1").split);
         assert!(!check_partition("q\u{e9}a\u{e9}; q{a}; m/\u{ab}/").split);
+    }
+
+    /// A heredoc named inside an interpolation has its body behind the
+    /// literal, where the lexer reads code: that is said. (PERL-10)
+    #[test]
+    fn a_heredoc_named_in_an_interpolation_is_flagged() {
+        for src in [
+            "print \"@{[ <<A ]}\";\n__END__\nA\nprint 1;\n",
+            "my $s = \"a\" =~ m/@{[ <<A ]}/;\n=pod\nA\nprint 1;\n",
+            "print \"${\\ <<\"A\"}\";\nx\nA\n",
+            "print qq{@{[ <<~A ]}};\n x\n A\n",
+            "my @l = `echo @{[ <<'A' ]}`;\nx\nA\n",
+            "s/@{[ <<A ]}/f()/e;\nx\nA\n",
+        ] {
+            assert!(check_partition(src).unterminated, "{src}");
+        }
+        // the body is inside the literal, no heredoc is named, or nothing interpolates
+        for src in [
+            "print \"@{[ <<A ]}\nx\nA\n\";",
+            "print \"@{[ 1 << 2 ]} $x <<A\"; print \"a <<A @{[ 1 ]}\";",
+            "print '@{[ <<A ]}'; print q{@{[ <<A ]}}; m'@{[ <<A ]}'; tr/@{<<A//;",
+            "print <<\"A\" . \"@{[ 1 ]}\";\nx\nA\n",
+        ] {
+            assert!(!check_partition(src).unterminated, "{src}");
+        }
     }
 
     /// Without signatures the parentheses behind a sub's name are one

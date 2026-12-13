@@ -100,6 +100,15 @@ backslash out before it reads the code and the bytes of the file are
 then not the program; where the code is deeper than eight substitutions
 inside each other; and where the replacement is empty.
 
+A heredoc named in the code a literal interpolates (`"@{[ <<A ]}"`)
+takes its body from the lines of that literal, or, when the literal has
+no line left behind the name, from the lines behind the literal's
+last. Those lines are then no code to perl, and the lexer, which does
+not read what a literal interpolates, reads them as code: where a
+literal holds a `<<` and a name behind a `@{` or a `${` on its last
+line, [`Lexed::unterminated`](crate::Lexed::unterminated) is set, and
+what the tokens behind that literal say is a guess.
+
 A heredoc named inside such code has its body looked for inside the
 code. perl takes it from behind the substitution's last line when the
 code has no line left for it; that is not followed, and
