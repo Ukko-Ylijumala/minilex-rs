@@ -50,6 +50,9 @@ static ARROW: &[u8] = b"->";
 
 /// One-byte punctuation; the longer operators are `operator_len`'s.
 const PUNCT1: &[u8] = b"()[]{};,.=+-*/%<>!?:&|^~@$\\";
+/// [`PUNCT1`] by byte: looked up once per operator, where `contains`
+/// would search the set each time.
+static IS_PUNCT1: [bool; 256] = byte_set(PUNCT1);
 
 /**
 The token vector's opening reservation, as bytes of source per token. PHP
@@ -397,7 +400,7 @@ impl Lexer<'_> {
                 self.attribute = true;
                 ATTRIBUTE.len()
             }
-            0 if PUNCT1.contains(&c) => 1,
+            0 if IS_PUNCT1[c as usize] => 1,
             len => len,
         };
         if len > 0 {
@@ -1084,6 +1087,17 @@ fn operator_len(b: &[u8]) -> usize {
         | (b'?', b'?', _) | (b'*', b'=' | b'*', _) | (b'/' | b'.' | b'%' | b'^', b'=', _) => 2,
         _ => 0,
     }
+}
+
+/// Which bytes are in `set`, as a table of all 256: made at compile time.
+const fn byte_set(set: &[u8]) -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut k = 0;
+    while k < set.len() {
+        table[set[k] as usize] = true;
+        k += 1;
+    }
+    table
 }
 
 /* ===== tests ===== */

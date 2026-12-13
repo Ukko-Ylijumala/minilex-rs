@@ -31,6 +31,9 @@ static CRLF: &[u8] = b"\r\n";
 /// One-byte punctuation; the longer operators are `operator_len`'s. The
 /// backtick is Python 2's `repr`.
 const PUNCT1: &[u8] = b"()[]{},:;.+-*/|&<>=%~^@!`";
+/// [`PUNCT1`] by byte: looked up once per operator, where `contains`
+/// would search the set each time.
+static IS_PUNCT1: [bool; 256] = byte_set(PUNCT1);
 
 /// The token vector's opening reservation, as bytes of source per token.
 const BYTES_PER_TOKEN: usize = 5;
@@ -158,7 +161,7 @@ impl Lexer<'_> {
                 (Kind::Number, number_end(b, i))
             }
             b'}' | b':' if self.ends_code(c) => return self.piece(i, i + 1),
-            _ if PUNCT1.contains(&c) => {
+            _ if IS_PUNCT1[c as usize] => {
                 self.bracket(c);
                 (Kind::Punct, i + operator_len(&b[i..]).max(1))
             }
@@ -438,6 +441,17 @@ fn operator_len(b: &[u8]) -> usize {
         | (b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'@' | b'=' | b'!' | b'<' | b'>', b'=', _) => 2,
         _ => 0,
     }
+}
+
+/// Which bytes are in `set`, as a table of all 256: made at compile time.
+const fn byte_set(set: &[u8]) -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut k = 0;
+    while k < set.len() {
+        table[set[k] as usize] = true;
+        k += 1;
+    }
+    table
 }
 
 /* ===== tests ===== */
