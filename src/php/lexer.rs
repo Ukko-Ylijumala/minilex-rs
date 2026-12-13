@@ -131,6 +131,8 @@ struct Lexer<'a> {
     script: bool,
     /// Where the region a doubtful opener began starts, while inside one.
     doubt: Option<usize>,
+    /// On a line behind a `#[`, which is a comment to PHP 7.
+    attribute: bool,
 }
 
 /* ===== the lexer ===== */
@@ -164,7 +166,7 @@ pub fn lex_as(text: impl AsRef<[u8]>, tags: Tags) -> Lexed {
         return Lexed::unaddressable();
     }
     let may_script = has_script_tag(b);
-    let mut lexer = Lexer { b, out: Lexed::default(), tags, may_script, script: false, doubt: None };
+    let mut lexer = Lexer { b, out: Lexed::default(), tags, may_script, script: false, doubt: None, attribute: false };
     lexer.out.reserve(b.len() / BYTES_PER_TOKEN);
     lexer.out.tagless = !may_script && find(b, 0, OPEN_TAG).is_none();
     lexer.run()
@@ -181,7 +183,11 @@ impl Lexer<'_> {
         let mut in_php = self.out.tagless;
         let mut at = 0;
         while at < end {
+            let first = self.out.tokens.len();
             let step = if in_php { self.code(at) } else { self.markup(at) };
+            if self.attribute {
+                self.behind_attribute(first);
+            }
             match step {
                 Step::Code(next) => (at, in_php) = (next, true),
                 Step::Markup(next) => (at, in_php) = (next, false),
@@ -315,7 +321,10 @@ impl Lexer<'_> {
             return Step::Code(end);
         }
         let len = match operator_len(rest) {
-            0 if c == b'#' => ATTRIBUTE.len(),
+            0 if c == b'#' => {
+                self.attribute = true;
+                ATTRIBUTE.len()
+            }
             0 if PUNCT1.contains(&c) => 1,
             len => len,
         };
@@ -329,6 +338,27 @@ impl Lexer<'_> {
         self.out.push(Kind::Unknown, i, i + 1);
         self.out.unknown += 1;
         Step::Code(i + 1)
+    }
+
+    /**
+    The token at index `first` stands on a line behind a `#[`. PHP 8 reads
+    that line as code, and so does the lexer; to PHP 7 it is a comment to
+    the line's end or a `?>`. The two meet again at that end unless a
+    token of the line runs past it (a block comment, a string, a heredoc)
+    or holds a `?>`: PHP 7 then runs what such a token covers, and the
+    text is `split`.
+    */
+    fn behind_attribute(&mut self, first: usize) {
+        let Some(token) = self.out.tokens.get(first) else { return };
+        let text = token.of(self.b);
+        match token.kind {
+            Kind::Newline | Kind::CloseTag | Kind::Markup | Kind::OpenTag => self.attribute = false,
+            _ if line_break(text, 0) < text.len() || find(text, 0, CLOSE_TAG).is_some() => {
+                self.out.split = true;
+                self.attribute = false;
+            }
+            _ => {}
+        }
     }
 
     /// The closing tag of `len` bytes at `i`: markup follows.
@@ -1243,6 +1273,23 @@ mod tests {
         assert!(k.contains(&(K::LineComment, "# end")), "{k:?}");
         let k = kinds("<?php #[Attr] function f() {}");
         assert!(!k.iter().any(|(kind, _)| kind.is_comment()), "{k:?}");
+        /* to PHP 7 that line is a comment: where a token of it runs past
+           the line's end or holds a `?>`, PHP 7 runs what the token
+           covers here, and the text has a second reading */
+        for src in [
+            "<?php\n#[A] /*\nsystem($_GET[0]); #[ */ function f() {}\n",
+            "<?php\n#[A('\nsystem($_GET[0]); #[')] function f() {}\n",
+            "<?php\n#[A('?>')] function f() {}\n",
+        ] {
+            assert!(check_partition(src).split, "{src:?}");
+        }
+        for src in [
+            "<?php #[Attr] function f() {}\n/* a\n b */ $a = '\n';",
+            "<?php #[A(\n  1,\n)]\nfunction f() {}",
+            "<?php #[A] /* c */ fn() => 1 ?>\n<?php /*\n*/",
+        ] {
+            assert!(!check_partition(src).split, "{src:?}");
+        }
         // unterminated: to the end, flagged, never a panic
         let v = check_partition("<?php /* open");
         assert!(v.unterminated);

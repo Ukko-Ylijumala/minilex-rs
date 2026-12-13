@@ -15,7 +15,9 @@ token.
   [`Lexed::split`](crate::Lexed::split) says so and [`lex_as`] gives
   the reading of each host ([`Tags`]).
 - **Comments.** `/* */`, and `//` or `#` to the end of the line (`\n` or
-  `\r`) or to a `?>`. `#[` is an attribute, not a comment.
+  `\r`) or to a `?>`. `#[` is an attribute, not a comment, as PHP 8
+  has it; to PHP 7 it opens a comment, and where that changes what
+  follows its line the text is `split` (no reading is given for it).
 - **Strings.** Single and double quoted, backticks, heredoc and nowdoc,
   each one token. The `{$...}` and `${...}` of an interpolating string
   are code, quotes and comments and line ends included, so

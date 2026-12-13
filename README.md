@@ -30,8 +30,8 @@ The frame is one for every language, and each language is a feature:
   with the lexer built in for it.
 - **PHP** (feature `php`): `php::lex`. Markup and code, with the script
   element PHP 5 took; the reading of each host for a file whose opening
-  tags are doubtful (`Lexed::split`, `php::Tags`); comments ended by a line break
-  of either kind or by `?>`; every string one token, with `{$...}` and
+  tags are doubtful (`Lexed::split`, `php::Tags`); comments ended by a
+  line break of either kind or by `?>`; every string one token, with `{$...}` and
   `${...}` read as the code they are; heredoc and nowdoc with PHP 7.3's
   indented closing; a git conflict marker that is no heredoc; and the
   text after `__halt_compiler();`, which never runs.
