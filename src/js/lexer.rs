@@ -28,10 +28,9 @@ from a table made once for that line (`RegexLine`).
 */
 
 use std::cmp::Ordering;
-use std::str::{self, FromStr};
 
 use memchr::memchr3;
-use strum::EnumString;
+use strum::{EnumIter, EnumString, IntoStaticStr};
 
 use crate::scan::{BLOCK_OPEN, BOM, LINE_COMMENT, block_comment_end};
 use crate::token::{Kind, Lexed};
@@ -55,7 +54,16 @@ static INTERPOLATION: &[u8] = b"${";
 const SEPARATOR_LEAD: u8 = 0xe2;
 
 /// One-byte punctuation; the longer operators are `operator_len`'s.
-const PUNCT1: &[u8] = b"{}()[];,<>+-*/%&|^!~?:=.@";
+static IS_PUNCT1: [bool; 256] = byte_set(b"{}()[];,<>+-*/%&|^!~?:=.@");
+/**
+The punctuation that starts nothing else: no white space, comment, string,
+name or number, no template's end, no regular expression. A token that
+starts with one is an operator, read before anything else is tried.
+*/
+static IS_PLAIN_OP: [bool; 256] = byte_set(b"{()[];,>+*%&|^!~?:=@");
+/// The ASCII bytes of a name: letters, digits, `_` and `$`.
+static IS_NAME_ASCII: [bool; 256] =
+    byte_set(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$");
 
 /// The token vector's opening reservation, as bytes of source per token:
 /// minified code runs denser than written code.
@@ -92,8 +100,12 @@ pub enum Goal {
     Module,
 }
 
-/// The words the lexer acts on, by what follows them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString)]
+/**
+The words the lexer acts on, by what follows them. Spelled as `strum`
+spells them; [`Lead::of`] matches the same bytes, and a test holds the
+two together.
+*/
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, EnumIter, IntoStaticStr)]
 #[strum(serialize_all = "lowercase")]
 enum Lead {
     // an expression follows
@@ -356,6 +368,10 @@ impl Lexer<'_> {
         let b = self.b;
         let c = b[i];
         let rest = &b[i..];
+        if IS_PLAIN_OP[c as usize] {
+            self.begin(c, false);
+            return self.punct(i, operator_len(rest).max(1));
+        }
         if space_at(b, i).is_some() {
             return self.space(i);
         }
@@ -379,24 +395,8 @@ impl Lexer<'_> {
             self.out.push(Kind::LineComment, i, end);
             return end;
         }
-        self.broke = self.fresh_line;
-        self.fresh_line = false;
-        let last = self.word.take();
-        self.last = last;
         let names = ident_start_len(b, i) > 0;
-        if self.broke {
-            self.line_broke(c, names);
-        }
-        /* a `function` or `class` that nothing of one follows was a name
-           (`{function: 1}`): no body is waited for */
-        let follows = match last {
-            Some(Lead::Function) => names || matches!(c, b'(' | b'*'),
-            Some(Lead::Class) => names || c == b'{',
-            _ => true,
-        };
-        if !follows {
-            self.bodies.pop();
-        }
+        self.begin(c, names);
         match c {
             b'\'' | b'"' => self.string(i),
             b'`' => self.template(i),
@@ -409,7 +409,7 @@ impl Lexer<'_> {
                 /* `yield` and `await` are names outside a generator and
                    an async function, and a `/` behind a name divides:
                    which they are here is the parser's to know */
-                self.out.split |= matches!(last, Some(Lead::Yield | Lead::Await));
+                self.out.split |= matches!(self.last, Some(Lead::Yield | Lead::Await));
                 match self.regex_end(i) {
                     Some(end) => self.value(Kind::Regex, i, end),
                     /* an operator, so that the line goes on as code; and
@@ -417,7 +417,7 @@ impl Lexer<'_> {
                        engine refuses the text or `prev` was wrong */
                     None => {
                         self.out.unterminated = true;
-                        self.punct(i)
+                        self.punct(i, operator_len(rest).max(1))
                     }
                 }
             }
@@ -425,16 +425,42 @@ impl Lexer<'_> {
             _ if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) => {
                 self.value(Kind::Number, i, number_end(b, i).max(i + 1))
             }
-            _ if operator_len(rest) > 0 || PUNCT1.contains(&c) => self.punct(i),
-            /* anything else: one byte, counted. A byte past ASCII is part
-               of a name or of white space, so what gets here is ASCII,
-               and a token never ends inside a character. */
-            _ => {
-                self.out.push(Kind::Unknown, i, i + 1);
-                self.out.unknown += 1;
-                self.prev = Prev::Operator;
-                i + 1
-            }
+            _ => match operator_len(rest) {
+                /* anything else: one byte, counted. A byte past ASCII is
+                   part of a name or of white space, so what gets here is
+                   ASCII, and a token never ends inside a character. */
+                0 if !IS_PUNCT1[c as usize] => {
+                    self.out.push(Kind::Unknown, i, i + 1);
+                    self.out.unknown += 1;
+                    self.prev = Prev::Operator;
+                    i + 1
+                }
+                len => self.punct(i, len.max(1)),
+            },
+        }
+    }
+
+    /**
+    A token that is no white space and no comment starts, with `c`, and
+    is a name or is not: the word before it becomes `last`, and what a
+    line break or this token ends has ended.
+    */
+    fn begin(&mut self, c: u8, names: bool) {
+        self.broke = self.fresh_line;
+        self.fresh_line = false;
+        self.last = self.word.take();
+        if self.broke {
+            self.line_broke(c, names);
+        }
+        /* a `function` or `class` that nothing of one follows was a name
+           (`{function: 1}`): no body is waited for */
+        let follows = match self.last {
+            Some(Lead::Function) => names || matches!(c, b'(' | b'*'),
+            Some(Lead::Class) => names || c == b'{',
+            _ => true,
+        };
+        if !follows {
+            self.bodies.pop();
         }
     }
 
@@ -553,6 +579,8 @@ impl Lexer<'_> {
         let b = self.b;
         let mut end = i + ident_start_len(b, i);
         loop {
+            // the bytes nearly every name is made of, without a call each
+            end += b[end..].iter().take_while(|&&c| IS_NAME_ASCII[c as usize]).count();
             match ident_part_len(b, end) {
                 0 => break,
                 len => end += len,
@@ -562,7 +590,7 @@ impl Lexer<'_> {
         // after `.` any name is a member, whatever it spells
         let lead = match self.prev {
             Prev::Member => None,
-            _ => str::from_utf8(&b[i..end]).ok().and_then(|word| Lead::from_str(word).ok()),
+            _ => Lead::of(&b[i..end]),
         };
         /* `of` is a word in the head of a `for`, behind what it binds
            (a name, or the `}` or `]` of a pattern); a name anywhere else */
@@ -646,10 +674,10 @@ impl Lexer<'_> {
         }
     }
 
-    /// The operator or bracket at `i`, and what it leaves behind it.
-    fn punct(&mut self, i: usize) -> usize {
+    /// The operator or bracket of `len` bytes at `i`, and what it leaves
+    /// behind it.
+    fn punct(&mut self, i: usize, len: usize) -> usize {
         let b = self.b;
-        let len = operator_len(&b[i..]).max(1);
         let op = &b[i..i + len];
         self.out.push(Kind::Punct, i, i + len);
         self.importing &= matches!(op, b"*" | b"," | b"{" | b"}");
@@ -908,6 +936,61 @@ impl RegexLine {
 
 /* ===== names, numbers and operators ===== */
 
+/// The table of the bytes in `set`, for a lookup in place of a search.
+const fn byte_set(set: &[u8]) -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut k = 0;
+    while k < set.len() {
+        table[set[k] as usize] = true;
+        k += 1;
+    }
+    table
+}
+
+impl Lead {
+    /// The word `word` spells, by its bytes: a match on them, where a
+    /// string's would check the bytes are text first.
+    fn of(word: &[u8]) -> Option<Self> {
+        Some(match *word {
+            [b'i', b'n'] => Self::In,
+            [b'o', b'f'] => Self::Of,
+            [b'd', b'o'] => Self::Do,
+            [b'i', b'f'] => Self::If,
+            [b'n', b'e', b'w'] => Self::New,
+            [b'l', b'e', b't'] => Self::Let,
+            [b'v', b'a', b'r'] => Self::Var,
+            [b't', b'r', b'y'] => Self::Try,
+            [b'f', b'o', b'r'] => Self::For,
+            [b'v', b'o', b'i', b'd'] => Self::Void,
+            [b'c', b'a', b's', b'e'] => Self::Case,
+            [b'f', b'r', b'o', b'm'] => Self::From,
+            [b'e', b'l', b's', b'e'] => Self::Else,
+            [b'w', b'i', b't', b'h'] => Self::With,
+            [b't', b'h', b'r', b'o', b'w'] => Self::Throw,
+            [b'y', b'i', b'e', b'l', b'd'] => Self::Yield,
+            [b'a', b'w', b'a', b'i', b't'] => Self::Await,
+            [b'c', b'l', b'a', b's', b's'] => Self::Class,
+            [b'a', b's', b'y', b'n', b'c'] => Self::Async,
+            [b'c', b'o', b'n', b's', b't'] => Self::Const,
+            [b'b', b'r', b'e', b'a', b'k'] => Self::Break,
+            [b'w', b'h', b'i', b'l', b'e'] => Self::While,
+            [b'r', b'e', b't', b'u', b'r', b'n'] => Self::Return,
+            [b't', b'y', b'p', b'e', b'o', b'f'] => Self::Typeof,
+            [b'd', b'e', b'l', b'e', b't', b'e'] => Self::Delete,
+            [b'i', b'm', b'p', b'o', b'r', b't'] => Self::Import,
+            [b'e', b'x', b'p', b'o', b'r', b't'] => Self::Export,
+            [b'd', b'e', b'f', b'a', b'u', b'l', b't'] => Self::Default,
+            [b'e', b'x', b't', b'e', b'n', b'd', b's'] => Self::Extends,
+            [b'f', b'i', b'n', b'a', b'l', b'l', b'y'] => Self::Finally,
+            [b'f', b'u', b'n', b'c', b't', b'i', b'o', b'n'] => Self::Function,
+            [b'c', b'o', b'n', b't', b'i', b'n', b'u', b'e'] => Self::Continue,
+            [b'd', b'e', b'b', b'u', b'g', b'g', b'e', b'r'] => Self::Debugger,
+            [b'i', b'n', b's', b't', b'a', b'n', b'c', b'e', b'o', b'f'] => Self::Instanceof,
+            _ => return None,
+        })
+    }
+}
+
 /// The length of what a name may start with at `i`, or 0: a letter, `_`,
 /// `$`, a character past ASCII that is no white space, a `\u` escape, or
 /// the `#` of a private name before one of those.
@@ -1011,7 +1094,10 @@ fn operator_len(b: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
     use std::time::{Duration, Instant};
+
+    use strum::IntoEnumIterator;
 
     use super::*;
 
@@ -1484,6 +1570,28 @@ mod tests {
         }
         // what only starts like one of them is
         assert_eq!(code("a\u{2014}b")[0], (K::Ident, "a\u{2014}b"));
+    }
+
+    /// [`Lead::of`] reads every word as `strum` spells it, and nothing
+    /// that is only near one.
+    #[test]
+    fn a_word_is_read_by_its_bytes_as_strum_spells_it() {
+        for lead in Lead::iter() {
+            let word: &str = lead.into();
+            assert_eq!(Lead::of(word.as_bytes()), Some(lead), "{word}");
+            let near = [
+                word.to_uppercase(),
+                format!("{word}s"),
+                format!("_{word}"),
+                word[1..].to_string(),
+                word[..word.len() - 1].to_string(),
+            ];
+            for near in near {
+                assert_eq!(Lead::of(near.as_bytes()), Lead::from_str(&near).ok(), "{near}");
+            }
+        }
+        assert_eq!(Lead::of(br"\u0069f"), None, "an escape spells a name, never a word");
+        assert_eq!(Lead::of(b"if\xff"), None);
     }
 
     #[test]
