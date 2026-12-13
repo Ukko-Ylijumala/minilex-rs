@@ -60,6 +60,8 @@ trait Source {
 
     fn size(&self) -> usize;
     fn byte(&self, at: usize) -> Option<u8>;
+    /// Whether `range` is a part of it.
+    fn holds(&self, range: Range<usize>) -> bool;
     fn part(&self, range: Range<usize>) -> Option<&Self>;
     fn view(capacity: usize) -> Self::View;
     fn len(view: &Self::View) -> usize;
@@ -76,6 +78,10 @@ impl Source for str {
 
     fn byte(&self, at: usize) -> Option<u8> {
         self.as_bytes().get(at).copied()
+    }
+
+    fn holds(&self, range: Range<usize>) -> bool {
+        range.start <= range.end && self.is_char_boundary(range.start) && self.is_char_boundary(range.end)
     }
 
     fn part(&self, range: Range<usize>) -> Option<&str> {
@@ -108,6 +114,10 @@ impl Source for [u8] {
 
     fn byte(&self, at: usize) -> Option<u8> {
         self.get(at).copied()
+    }
+
+    fn holds(&self, range: Range<usize>) -> bool {
+        range.start <= range.end && range.end <= self.len()
     }
 
     fn part(&self, range: Range<usize>) -> Option<&[u8]> {
@@ -157,6 +167,18 @@ impl<T> CodeView<T> {
     }
 }
 
+impl<V> CodeView<V> {
+    /// Copies the stretch `run` of `text`, which it holds, to the view's end.
+    fn keep<S: Source<View = V> + ?Sized>(&mut self, text: &S, run: Option<Span>) {
+        if let Some((from, to)) = run
+            && let Some(kept) = text.part(from..to)
+        {
+            self.align(S::len(&self.text), from);
+            S::push(&mut self.text, kept);
+        }
+    }
+}
+
 impl Lexed {
     /**
     The text with its comments removed ([`CodeView`] has the rules), and
@@ -195,8 +217,13 @@ impl Lexed {
         let mut prev_wordy = false;
         // the last token kept is a `/`, with nothing kept behind it yet
         let mut prev_slash = false;
+        /* The stretch of the text kept since the last thing removed and
+           not yet copied: tokens that follow one another in the text are
+           copied as one piece, with one entry on the way back. `at` is
+           where the view would end were it copied. */
+        let mut run: Option<Span> = None;
+        let mut at = 0;
         for (i, t) in self.tokens.iter().enumerate() {
-            let at = S::len(&view.text);
             match t.kind {
                 /* the end of what is run, where it starts: with it gone, a
                    reader of the view cannot take the data behind a halt
@@ -220,8 +247,10 @@ impl Lexed {
                        with anywhere */
                     let opens = prev_slash && next.is_some_and(|n| text.byte(n.start as usize) == Some(b'*'));
                     if (prev_wordy && next_wordy) || opens {
+                        view.keep(text, run.take());
                         view.align(at, t.start as usize);
                         S::push_space(&mut view.text);
+                        at += 1;
                         prev_wordy = false;
                         prev_slash = false;
                     }
@@ -237,10 +266,17 @@ impl Lexed {
                 _ if self.tagless && open.is_none() => open = Some(at),
                 _ => {}
             }
-            let Some(kept) = text.part(t.range()) else { continue };
-            view.align(at, t.start as usize);
-            S::push(&mut view.text, kept);
-            let end = S::len(&view.text);
+            if !text.holds(t.range()) {
+                continue;
+            }
+            match &mut run {
+                Some((_, to)) if *to == t.start as usize => *to = t.end as usize,
+                _ => {
+                    view.keep(text, run.take());
+                    run = Some(t.span());
+                }
+            }
+            let end = at + t.len();
             // as the span lists do: a literal the lexer is not sure of bounds nothing
             if self.vouches() {
                 if t.kind.is_heredoc() {
@@ -254,9 +290,11 @@ impl Lexed {
                 prev_wordy = t.kind.is_wordy();
             }
             prev_slash = t.end.checked_sub(1).and_then(|at| text.byte(at as usize)) == Some(b'/');
+            at = end;
         }
+        view.keep(text, run);
         if let Some(o) = open {
-            view.code.push((o, S::len(&view.text)));
+            view.code.push((o, at));
         }
         view
     }
