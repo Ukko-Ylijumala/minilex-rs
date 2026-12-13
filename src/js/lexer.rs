@@ -350,8 +350,10 @@ impl Lexer<'_> {
                 self.out.unterminated = true;
                 b.len()
             });
-            // a comment that holds a line break is one, to what follows it
-            self.fresh_line |= line_end(b, i) < end;
+            /* a comment that holds a line break is one, to what follows
+               it; looked for in the comment alone, or a line of many
+               comments is read to its end once for each */
+            self.fresh_line |= line_end(&b[..end], i) < end;
             self.out.push(Kind::BlockComment, i, end);
             return end;
         }
@@ -1399,7 +1401,7 @@ mod tests {
                 }
             }
         }
-        for unit in ["/[", "(/", "=[/];", "/ [/] ", "a=/\\", "/[/"] {
+        for unit in ["/[", "(/", "=[/];", "/ [/] ", "a=/\\", "/[/", "/**/", "*/", "/* */ a "] {
             let src = unit.repeat(1_000_000 / unit.len());
             let t0 = Instant::now();
             let v = lex(&src);
