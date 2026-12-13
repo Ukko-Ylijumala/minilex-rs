@@ -1060,9 +1060,10 @@ impl<'a> Lexer<'a> {
 
     fn right_curly(&mut self, i: usize) -> usize {
         self.nest(false);
-        if let Some(restore) = self.close() {
-            self.expect = restore;
-        }
+        /* A brace the text never opened closes the loop that `-n` or
+           `-p` on the `#!` line wraps the file in, and a statement
+           starts behind it; without the switch perl refuses the file. */
+        self.expect = self.close().unwrap_or(Expect::State);
         self.emit(Kind::Punct, i, i + 1)
     }
 
@@ -2780,6 +2781,9 @@ mod tests {
         assert!(!pattern("{ 'a', 1 } /2/ 1;"));
         assert!(!pattern("{} /2/ 1;"));
         assert!(pattern("{ a; } /x/"));
+        // a brace the text never opened ends a block all the same (PERL-15)
+        assert_eq!(of_kind("#!/usr/bin/perl -n\n1 } /1;#/; print 1; {\n", K::Regex), ["/1;#/"]);
+        assert_eq!(of_kind("#!/usr/bin/perl -n\n1 } /1;#/; print 1; {\n", K::LineComment), ["#!/usr/bin/perl -n"]);
         // a word alone in a subscript is a string, whatever it spells
         assert_eq!(code("$h{s}{y}{q}{-tr}{ m } = 1;").iter().filter(|(k, _)| *k == K::Ident).count(), 5);
         assert_eq!(texts("$h{-x}"), ["$h", "{", "-", "x", "}"]);
