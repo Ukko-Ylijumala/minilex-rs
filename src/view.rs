@@ -213,7 +213,9 @@ impl Lexed {
             literal: Vec::new(),
             cuts: Vec::new(),
         };
-        let mut open: Option<usize> = None;
+        let mut open: Option<usize> = self.tagless.then_some(0);
+        // behind dead text, where no tag is needed: what follows is run again
+        let mut dead = false;
         let mut prev_wordy = false;
         // the last token kept is a `/`, with nothing kept behind it yet
         let mut prev_slash = false;
@@ -229,9 +231,12 @@ impl Lexed {
                    reader of the view cannot take the data behind a halt
                    for the code before it */
                 Kind::Dead => {
-                    if let Some(o) = open.take() {
+                    if let Some(o) = open.take()
+                        && o < at
+                    {
                         view.code.push((o, at));
                     }
+                    dead = self.tagless;
                     continue;
                 }
                 Kind::BlockComment | Kind::LineComment => {
@@ -262,9 +267,11 @@ impl Lexed {
                         view.code.push((o, at + t.len()));
                     }
                 }
-                // where no tag is needed, what follows dead text is run again
-                _ if self.tagless && open.is_none() => open = Some(at),
                 _ => {}
+            }
+            if dead && !t.kind.is_comment() {
+                open = Some(at);
+                dead = false;
             }
             if !text.holds(t.range()) {
                 continue;

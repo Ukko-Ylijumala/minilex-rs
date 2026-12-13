@@ -276,7 +276,9 @@ impl Lexed {
     */
     pub fn code_regions(&self) -> Vec<Span> {
         let mut out: Vec<Span> = Vec::new();
-        let mut open: Option<usize> = None;
+        let mut open: Option<usize> = self.tagless.then_some(0);
+        // behind dead text, where no tag is needed: what follows is run again
+        let mut dead = false;
         for t in &self.tokens {
             match t.kind {
                 Kind::OpenTag if open.is_none() => open = Some(t.start as usize),
@@ -289,11 +291,17 @@ impl Lexed {
                    it: without this the region would run on over the data
                    that follows */
                 Kind::Dead => {
-                    if let Some(o) = open.take() {
+                    if let Some(o) = open.take()
+                        && o < t.start as usize
+                    {
                         out.push((o, t.start as usize));
                     }
+                    dead = self.tagless;
                 }
-                _ if self.tagless && open.is_none() => open = Some(t.start as usize),
+                _ if dead => {
+                    open = Some(t.start as usize);
+                    dead = false;
+                }
                 _ => {}
             }
         }
@@ -473,6 +481,13 @@ mod tests {
         assert_eq!(reopened.code_regions(), [(0, 4), (6, 9)]);
         let dead = Lexed { tokens: vec![token(Kind::Dead, 0, 4)], tagless: true, ..Lexed::default() };
         assert!(dead.code_regions().is_empty());
+        // a closing tag there ends what is run for good: markup follows it
+        let closed = Lexed {
+            tokens: vec![token(Kind::Ident, 0, 4), token(Kind::CloseTag, 4, 6), token(Kind::Markup, 6, 9)],
+            tagless: true,
+            ..Lexed::default()
+        };
+        assert_eq!(closed.code_regions(), [(0, 6)]);
         let huge = Lexed::unaddressable();
         assert!(huge.unknown == 1 && huge.unterminated && huge.code_regions().is_empty());
         assert!(Lexed::too_long(u32::MAX as usize + 1) && !Lexed::too_long(u32::MAX as usize));
