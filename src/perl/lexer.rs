@@ -32,6 +32,7 @@ text: the bodies wait in `bodies` until the walk reaches the end of the
 line (`gap`), and whatever scans across a line break steps over them.
 */
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem;
 use std::str;
@@ -1084,7 +1085,7 @@ impl<'a> Lexer<'a> {
                 b'`' => Kind::Backtick,
                 _ => Kind::Heredoc,
             };
-            (kind, &b[quote + 1..close], close + 1)
+            (kind, heredoc_name(&b[quote + 1..close], b[quote]), close + 1)
         } else {
             let bare = self.at(s) == b'\\';
             let from = s + usize::from(bare);
@@ -1092,7 +1093,7 @@ impl<'a> Lexer<'a> {
                 return None;
             }
             let end = ident_end(b, from);
-            (if bare { Kind::Nowdoc } else { Kind::Heredoc }, &b[from..end], end)
+            (if bare { Kind::Nowdoc } else { Kind::Heredoc }, Cow::Borrowed(&b[from..end]), end)
         };
         self.emit(kind, i, end);
         self.expect = Expect::Operator;
@@ -1110,7 +1111,7 @@ impl<'a> Lexer<'a> {
             self.out.unterminated = true;
             return Some(end);
         }
-        let to = heredoc_end(b, from, label, indented).unwrap_or_else(|| self.unclosed());
+        let to = heredoc_end(b, from, &label, indented).unwrap_or_else(|| self.unclosed());
         if to > from {
             self.bodies.push(Token::new(kind, from as u32, to as u32));
         }
@@ -1924,6 +1925,32 @@ fn delimiter(b: &[u8], at: usize) -> Delim<'_> {
 }
 
 /**
+The name of a heredoc as the line that ends it spells it, from the name
+`quoted` between two `quote`s: a backslash before the quote is not part
+of it, and any other is (`delimcpy`).
+*/
+fn heredoc_name(quoted: &[u8], quote: u8) -> Cow<'_, [u8]> {
+    if !quoted.windows(2).any(|pair| pair == [b'\\', quote]) {
+        return Cow::Borrowed(quoted);
+    }
+    let mut name = Vec::with_capacity(quoted.len());
+    let mut at = 0;
+    while at < quoted.len() {
+        let next = quoted.get(at + 1).copied();
+        if quoted[at] == b'\\' && next == Some(quote) {
+            at += 1;
+        } else if quoted[at] == b'\\' && next == Some(b'\\') {
+            // two backslashes are two, and the second keeps nothing
+            name.push(b'\\');
+            at += 1;
+        }
+        name.push(quoted[at]);
+        at += 1;
+    }
+    Cow::Owned(name)
+}
+
+/**
 Just past the line that ends the heredoc whose body starts at `from`:
 the line that is `label` and nothing else, behind white space when the
 heredoc is an indented one. `None` when no line is.
@@ -2365,6 +2392,11 @@ mod tests {
                 (K::Ident, "z"),
             ]
         );
+        // a quote escaped in the name is the quote in the line that ends it (PERL-9)
+        let src = "print <<\"a\\\"b\";\ntext\na\"b\nprint 1;\nprint <<'x';\na\\\"b\nx\n";
+        assert_eq!(of_kind(src, K::Heredoc), ["<<\"a\\\"b\"", "text\na\"b\n"]);
+        assert_eq!(of_kind(src, K::Nowdoc), ["<<'x'", "a\\\"b\nx\n"]);
+        assert_eq!(heredoc_name(b"a\\\\\\'b\\c", b'\'').as_ref(), b"a\\\\'b\\c");
         /* behind the name, a carriage return breaks the line: it ends a
            comment, and documentation may start behind it (PERL-8) */
         let src = "print <<A; # c\rprint 1;\nbody\nA\n";
