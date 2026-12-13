@@ -55,6 +55,15 @@ const PUNCT1: &[u8] = b"()[]{};,.=+-*/%<>!?:&|^~@$\\";
 static IS_PUNCT1: [bool; 256] = byte_set(PUNCT1);
 
 /**
+The operators that open nothing else, so that no test before the
+operators' in `code` can match at them: `?` (`?>`), `<` (`</script`,
+`<<<`), `/` and `#` (comments), `$` (a variable), `\` (a name) and `.`
+(a number) are left out. These go to `operator_len` right after the
+white space.
+*/
+static IS_PLAIN_OP: [bool; 256] = byte_set(b"()[]{};,=+-*%>!:&|^~@");
+
+/**
 The token vector's opening reservation, as bytes of source per token. PHP
 runs about one token per 6 bytes once runs of white space are tokens too;
 sizing for that at the start spares the vector its dozen doublings on a
@@ -313,6 +322,11 @@ impl Lexer<'_> {
         if c.is_ascii_whitespace() {
             let (kind, end) = whitespace(b, i);
             self.out.push(kind, i, end);
+            return Step::Code(end);
+        }
+        if IS_PLAIN_OP[c as usize] {
+            let end = i + operator_len(rest).max(1);
+            self.out.push(Kind::Punct, i, end);
             return Step::Code(end);
         }
         if rest.starts_with(CLOSE_TAG) {
