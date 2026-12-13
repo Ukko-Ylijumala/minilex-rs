@@ -49,7 +49,15 @@ pub fn value(kind: Kind, raw: &[u8]) -> Option<Cow<'_, [u8]>> {
     match kind {
         Kind::SingleQuoted | Kind::DoubleQuoted if !raw.is_empty() => {
             let (end, closed) = string_end(raw, 0);
-            Some(unescape(&raw[1..(end - usize::from(closed)).max(1)]))
+            let mut held = &raw[1..(end - usize::from(closed)).max(1)];
+            /* a backslash the text ends behind does nothing in a string;
+               only in a name or an address is it the replacement
+               character `unescape` makes of it */
+            let backslashes = held.iter().rev().take_while(|&&c| c == b'\\').count();
+            if !closed && backslashes % 2 == 1 {
+                held = &held[..held.len() - 1];
+            }
+            Some(unescape(held))
         }
         Kind::Url => url_address(raw).map(unescape),
         Kind::Ident => Some(unescape(raw)),
@@ -177,6 +185,12 @@ mod tests {
         assert_eq!(said(Kind::SingleQuoted, b"'ab"), some(b"ab"));
         assert_eq!(said(Kind::SingleQuoted, b"'ab\\'"), some(b"ab'"));
         assert_eq!(said(Kind::SingleQuoted, b"'"), some(b""));
+        // nor does the backslash it ends in add anything, unless it is escaped itself
+        assert_eq!(said(Kind::SingleQuoted, b"'a\\"), some(b"a"));
+        assert_eq!(said(Kind::DoubleQuoted, b"\"\\"), some(b""));
+        assert_eq!(said(Kind::SingleQuoted, b"'a\\\\"), some(b"a\\"));
+        assert_eq!(said(Kind::SingleQuoted, b"'a\\\\\\"), some(b"a\\"));
+        assert_eq!(said(Kind::Ident, b"a\\"), some("a\u{fffd}".as_bytes()));
         assert_eq!(said(Kind::SingleQuoted, b""), None);
         assert_eq!(said(Kind::Ident, b"e\\78pression"), some(b"expression"));
         assert_eq!(said(Kind::Ident, b"#\\66 ff"), some(b"#fff"));
