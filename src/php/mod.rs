@@ -10,10 +10,10 @@ token.
   files written for it are still about. A text with no opener anywhere
   is code from its first byte ([`Lexed::tagless`](crate::Lexed::tagless)),
   which is how PHP reads the argument of `eval`.
-- **Two readings.** The script element and the bare `<?` open nothing
-  on some hosts. Where that changes what a file is,
-  [`Lexed::split`](crate::Lexed::split) says so and [`lex_as`] with
-  [`Tags::Real`] gives the other reading.
+- **More than one reading.** The script element and the bare `<?` each
+  open nothing on some hosts. Where that hides code a host runs,
+  [`Lexed::split`](crate::Lexed::split) says so and [`lex_as`] gives
+  the reading of each host ([`Tags`]).
 - **Comments.** `/* */`, and `//` or `#` to the end of the line (`\n` or
   `\r`) or to a `?>`. `#[` is an attribute, not a comment.
 - **Strings.** Single and double quoted, backticks, heredoc and nowdoc,

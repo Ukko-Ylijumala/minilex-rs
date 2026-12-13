@@ -72,23 +72,44 @@ Two of them are doubtful. `<script language="php">` opens nothing since
 PHP 7.0, and a bare `<?` opens nothing where `short_open_tag` is off,
 which an account can set either way for its own directory. The text
 behind such an opener is code on one host and markup on the next, and
-what is lexed there can run over a real `<?php` or `<?=` behind it: a
-`/*` after `<script language="php">` ends at the first `*/` in the file,
-wherever that is.
+what is lexed there can run over an opener behind it that the next host
+takes: a `/*` after `<script language="php">` ends at the first `*/` in
+the file, wherever that is.
 
-One token stream cannot hold both readings, so [`lex`] keeps the one that
-takes every opener and sets [`Lexed::split`] where the two disagree;
-`lex_as(.., Tags::Real)` gives the other. Whoever must not miss code
-reads a split file under both.
+That makes four hosts, one for each value here. One token stream cannot
+hold their readings, so [`lex`] keeps the one that takes every opener
+and sets [`Lexed::split`] where a region that a doubtful opener began
+holds an opener another host takes: a real tag, a bare `<?` inside a
+script element, a script element behind a bare `<?`. `lex_as` gives each
+of the other readings. Whoever must not miss code reads a split file
+under all of them.
 */
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Tags {
-    /// Every opener PHP has ever taken: the script element and a bare
-    /// `<?` as well.
+    /// Every opener PHP has ever taken, the script element and a bare
+    /// `<?` as well: PHP 5 with `short_open_tag` on.
     #[default]
     Any,
+    /// `<?php`, `<?=` and a bare `<?`: PHP 7 and later with
+    /// `short_open_tag` on, which it is wherever no php.ini turns it off.
+    Short,
+    /// `<?php`, `<?=` and the script element: PHP 5 with `short_open_tag`
+    /// off.
+    Script,
     /// `<?php` and `<?=` only: PHP 7 and later with `short_open_tag` off.
     Real,
+}
+
+impl Tags {
+    /// Whether a bare `<?` opens PHP.
+    const fn short(self) -> bool {
+        matches!(self, Tags::Any | Tags::Short)
+    }
+
+    /// Whether `<script language="php">` opens PHP.
+    const fn script(self) -> bool {
+        matches!(self, Tags::Any | Tags::Script)
+    }
 }
 
 /// Where the lexer goes on, and in what.
@@ -175,25 +196,17 @@ impl Lexer<'_> {
     fn markup(&mut self, i: usize) -> Step {
         let b = self.b;
         let n = b.len();
-        if self.tags == Tags::Real {
-            let Some((open, len)) = find_real_open(b, i, n) else {
-                self.out.push(Kind::Markup, i, n);
-                return Step::End;
-            };
-            if open > i {
-                self.out.push(Kind::Markup, i, open);
-            }
-            self.out.push(Kind::OpenTag, open, open + len);
-            return Step::Code(open + len);
-        }
         /* The script element only matters if it comes before the next
-           `<?`, so that is as far as it is looked for, and not at all in
+           tag, so that is as far as it is looked for, and not at all in
            a text that has none. Searched to the end of the text on every
            return to markup, a template of twenty thousand `?>...<?php`
            transitions takes minutes. A tag holds no `<`, so one that
            starts before the `<?` also ends before it. */
-        let tag = find(b, i, OPEN_TAG);
-        let script = match self.may_script {
+        let tag = match self.tags.short() {
+            true => find(b, i, OPEN_TAG),
+            false => find_real_open(b, i, n).map(|(at, _)| at),
+        };
+        let script = match self.may_script && self.tags.script() {
             true => find_script_open(&b[..tag.unwrap_or(n)], i),
             false => None,
         };
@@ -390,14 +403,26 @@ impl Lexer<'_> {
             .is_some_and(|t| t.kind == Kind::Punct && t.of(self.b).ends_with(ARROW))
     }
 
-    /// A doubtful region ends at `end`: the text is `split` when a real
-    /// opening tag lies inside it.
+    /**
+    A doubtful region ends at `end`: the text is `split` when an opener
+    lies inside it that a host without this region's opener takes. That
+    is any `<?` inside a script element (the real ones everywhere, the
+    bare one on PHP 7 with short tags), and behind a bare `<?` a real tag
+    or a script element.
+    */
     fn settle(&mut self, end: usize) {
-        if let Some(from) = self.doubt.take()
-            && !self.out.split
-        {
-            self.out.split = find_real_open(self.b, from, end).is_some();
+        let Some(from) = self.doubt.take() else { return };
+        if self.out.split {
+            return;
         }
+        let region = &self.b[..end];
+        self.out.split = match self.script {
+            true => find(region, from, OPEN_TAG).is_some(),
+            false => {
+                find_real_open(self.b, from, end).is_some()
+                    || (self.may_script && find_script_open(region, from).is_some())
+            }
+        };
     }
 }
 
@@ -1090,6 +1115,40 @@ mod tests {
         assert!(any.tokens.iter().any(|t| t.kind == Kind::Ident && t.start as usize == sys));
         // with no tag of either kind the text is code under both
         assert!(lex_as("echo 1;", Tags::Real).tagless);
+    }
+
+    /**
+    The four hosts: the script element and the bare `<?` are each taken
+    or not. A region one of them opened that holds the other is read a
+    third way by the host that takes only the other, and `split` says so.
+    (PHP 8.3 with `short_open_tag` on runs the `system` of the first.)
+    */
+    #[test]
+    fn each_host_has_its_reading() {
+        let code = |src: &str, tags: Tags| {
+            let v = lex_as(src, tags);
+            let mut at = 0;
+            for t in &v.tokens {
+                assert_eq!(t.start as usize, at, "{src:?} {tags:?}");
+                at = t.end as usize;
+            }
+            assert_eq!(at, src.len());
+            v.tokens.iter().any(|t| t.kind == Kind::Ident && t.text(src) == "system")
+        };
+        // a short tag inside a script element: code on PHP 7 with short tags only
+        let src = "<script language=\"php\"> /* </script><? system($_GET[0]); /* */ ?>";
+        assert!(lex(src).split);
+        assert_eq!([Tags::Any, Tags::Short, Tags::Script, Tags::Real].map(|t| code(src, t)), [false, true, false, false]);
+        // a script element behind a short tag: code on PHP 5 without short tags only
+        let src = "<? /* ?><script language=php>system($_GET[0]); /* */</script>";
+        assert!(lex(src).split);
+        assert_eq!([Tags::Any, Tags::Short, Tags::Script, Tags::Real].map(|t| code(src, t)), [false, false, true, false]);
+        // neither inside the other: no reading hides what another runs
+        let src = "<? a(); ?><script language=php>system($_GET[0]);</script><? b(); ?>";
+        assert!(!lex(src).split);
+        assert_eq!([Tags::Any, Tags::Short, Tags::Script, Tags::Real].map(|t| code(src, t)), [true, false, true, false]);
+        let opens = |tags| lex_as(src, tags).tokens.iter().filter(|t| t.kind == Kind::OpenTag).count();
+        assert_eq!([Tags::Any, Tags::Short, Tags::Script, Tags::Real].map(opens), [3, 2, 1, 0]);
     }
 
     #[test]
