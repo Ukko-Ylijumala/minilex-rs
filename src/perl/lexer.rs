@@ -947,7 +947,8 @@ impl<'a> Lexer<'a> {
         if matches!(next, b'=' | b'>' | b'~') {
             return self.op(i, 2, Expect::Term);
         }
-        let line_start = i == 0 || b[i - 1] == b'\n';
+        // perl takes a byte order mark off the first line before it reads it
+        let line_start = i == 0 || b[i - 1] == b'\n' || (i == BOM.len() && b.starts_with(BOM));
         if self.expect == Expect::State && line_start && next.is_ascii_alphabetic() {
             return self.pod(i);
         }
@@ -2332,6 +2333,10 @@ mod tests {
         assert!(!v.unterminated);
         // behind a block and behind a `;` a statement starts
         assert_eq!(of_kind("sub f ($) {\n}\n=item x\n=cut\n1;", K::BlockComment), ["=item x\n=cut"]);
+        // behind a byte order mark the first line starts (PERL-3)
+        let src = "\u{feff}=pod\nprint 0;\n=cut\nprint 1;\n";
+        assert_eq!(of_kind(src, K::BlockComment), ["=pod\nprint 0;\n=cut"]);
+        assert_eq!(texts(src)[1..], ["print", "1", ";"]);
     }
 
     #[test]
