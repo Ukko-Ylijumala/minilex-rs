@@ -109,10 +109,13 @@ literal holds a `<<` and a name behind a `@{` or a `${` on its last
 line, [`Lexed::unterminated`](crate::Lexed::unterminated) is set, and
 what the tokens behind that literal say is a guess.
 
-A heredoc named inside such code has its body looked for inside the
-code. perl takes it from behind the substitution's last line when the
-code has no line left for it; that is not followed, and
-[`Lexed::unterminated`](crate::Lexed::unterminated) is set.
+A heredoc named in the code of a substitution is followed as perl
+follows it: its body is the next lines of that code, and when the code
+has no line left behind the name, the lines behind the one the
+substitution ends on, after the bodies that line already has. The one
+shape not followed is code that has lines of its own left while the
+line the substitution stands in has bodies waiting;
+[`Lexed::unterminated`](crate::Lexed::unterminated) is set there.
 
 ## Where a text has two readings
 

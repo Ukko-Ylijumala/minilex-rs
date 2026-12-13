@@ -259,7 +259,11 @@ struct Line<'a> {
 
 /// The text being lexed and what the walk carries along.
 struct Lexer<'a> {
+    /// The text being walked: all of it, or in the code of a
+    /// substitution the text to where that code ends.
     b: &'a [u8],
+    /// All of the text.
+    whole: &'a [u8],
     out: Lexed,
     expect: Expect,
     /// The braces and square brackets open, innermost last: what to
@@ -337,6 +341,7 @@ pub fn lex(text: impl AsRef<[u8]>) -> Lexed {
     }
     let mut lexer = Lexer {
         b,
+        whole: b,
         out: Lexed { tagless: true, ..Lexed::default() },
         expect: Expect::State,
         brackets: Vec::new(),
@@ -1295,19 +1300,30 @@ impl<'a> Lexer<'a> {
         self.expect = Expect::Operator;
         // the line's end is looked for once, however many heredocs it names
         self.cr_line = (end, if self.in_cr_line(end) { self.cr_line.1 } else { newline(b, end) });
-        // the body: behind the bodies this line already has, or on the next line
-        let from = match self.gap {
-            Some((_, to)) => to,
-            None => find_byte(b, end, b'\n').map_or(b.len(), |line| line + 1),
+        /* The body: behind the bodies this line already has, or on the
+           next line. The code of a substitution that has no line left
+           behind the name is not where perl looks: it takes the body
+           from the file, behind the line the substitution ends on. */
+        let line = || find_byte(b, end, b'\n');
+        let (text, from) = match self.gap {
+            Some((_, to)) if to <= b.len() => (b, to),
+            Some((_, to)) if line().is_none() => (self.whole, to),
+            Some(_) => {
+                /* a line of the code is left, and the line the
+                   substitution stands in has bodies waiting behind it:
+                   two places for bodies at once are not followed */
+                self.out.unterminated = true;
+                return Some(end);
+            }
+            None => match line() {
+                Some(line) => (b, line + 1),
+                None => (self.whole, find_byte(self.whole, b.len(), b'\n').map_or(self.whole.len(), |line| line + 1)),
+            },
         };
-        if from > b.len() {
-            /* in the code of a substitution, behind a heredoc of the line
-               the substitution stands in: where perl looks for this body
-               is not for a lexer to follow */
+        let to = heredoc_end(text, from, &label, indented).unwrap_or_else(|| {
             self.out.unterminated = true;
-            return Some(end);
-        }
-        let to = heredoc_end(b, from, &label, indented).unwrap_or_else(|| self.unclosed());
+            text.len()
+        });
         if to > from {
             self.bodies.push(Token::new(kind, from as u32, to as u32));
         }
@@ -3564,6 +3580,33 @@ mod tests {
         ] {
             assert!(!check_partition(src).unterminated, "{src}");
         }
+    }
+
+    /// A heredoc named in the code of a substitution, with no line of
+    /// the code left for it, has its body behind the substitution. (PERL-7)
+    #[test]
+    fn a_heredoc_in_evaluated_code_has_its_body_behind_the_line() {
+        let src = "$_ = 'a'; s{a}{ <<A }e;\n=pod\nA\nprint 1;\n";
+        let v = check_partition(src);
+        assert!(!v.unterminated);
+        assert_eq!(of_kind(src, K::Heredoc), ["<<A", "=pod\nA\n"]);
+        assert_eq!(of_kind(src, K::BlockComment), [""; 0]);
+        assert_eq!(texts(src)[6..], ["}e", ";", "=pod\nA\n", "print", "1", ";"]);
+        // behind the bodies the line already has, and before the ones it names later
+        let src = "print <<X; s/a/<<A . <<'B'/e; print <<Y;\nx\nX\na\nA\nb\nB\ny\nY\n1;";
+        assert!(!check_partition(src).unterminated);
+        assert_eq!(of_kind(src, K::Heredoc), ["<<X", "<<A", "<<Y", "x\nX\n", "a\nA\n", "y\nY\n"]);
+        assert_eq!(of_kind(src, K::Nowdoc), ["<<'B'", "b\nB\n"]);
+        // with a line of the code left, the body is in the code
+        let src = "s{a}{ <<A\nx\nA\n}e;\nprint 1;";
+        assert_eq!(of_kind(src, K::Heredoc), ["<<A", "x\nA\n"]);
+        assert_eq!(texts(src)[3..], ["}e", ";", "print", "1", ";"]);
+        // in code inside code
+        let src = "s{a}{ s{b}{ <<A }e }e;\nx\nA\n1;";
+        assert_eq!(of_kind(src, K::Heredoc), ["<<A", "x\nA\n"]);
+        // no line that ends it, and bodies in two places at once
+        assert!(check_partition("s{a}{ <<A }e;\nx\n").unterminated);
+        assert!(check_partition("print <<X; s{a}{ <<A\nx\nA\n}e;\nx\nX\n").unterminated);
     }
 
     /// Without signatures the parentheses behind a sub's name are one
