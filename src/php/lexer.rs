@@ -454,8 +454,10 @@ fn find_script_open(b: &[u8], from: usize) -> Option<(usize, usize)> {
 
 /**
 The length of the opening tag at `at` (a `<?`) when it opens PHP on every
-host: `<?=`, or `<?php` in any case before white space or the end of the
-text. `<?phpx` is the short tag and a name.
+host: `<?=`, or `<?php` in any case before a space, a tab, a line end or
+the end of the text. `<?phpx` is the short tag and a name, and so is
+`<?php` before a form feed, which is white space to much else and not to
+PHP here.
 */
 fn real_open_len(b: &[u8], at: usize) -> Option<usize> {
     let rest = &b[at + OPEN_TAG.len()..];
@@ -463,7 +465,7 @@ fn real_open_len(b: &[u8], at: usize) -> Option<usize> {
         return Some(OPEN_TAG.len() + 1);
     }
     let long = starts_with_ignore_case(rest, OPEN_PHP)
-        && rest.get(OPEN_PHP.len()).is_none_or(|c| c.is_ascii_whitespace());
+        && rest.get(OPEN_PHP.len()).is_none_or(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r'));
     long.then_some(OPEN_TAG.len() + OPEN_PHP.len())
 }
 
@@ -1548,6 +1550,15 @@ mod tests {
         assert_eq!(kinds("<?Php\n$x;")[0], (K::OpenTag, "<?Php"));
         assert_eq!(kinds("<?phpx $x;")[0], (K::OpenTag, "<?"));
         assert_eq!(kinds("<?php")[0], (K::OpenTag, "<?php"));
+        assert_eq!(kinds("<?php\r$x;")[0], (K::OpenTag, "<?php"));
+        /* a form feed is not what PHP wants behind it: the short tag and
+           a name where short tags are on, markup where they are off, and
+           there the real tag behind it runs (PHP 8.3 does) */
+        let src = "<?php\x0c /* <?php system($_GET[0]); /* */\n";
+        let any = check_partition(src);
+        assert_eq!(kinds(src)[..2], [(K::OpenTag, "<?"), (K::Ident, "php")]);
+        assert!(any.split && !any.code_view(src).text.contains("system"));
+        assert!(lex_as(src, Tags::Real).code_view(src).text.contains("system"));
     }
 
     /// A heredoc's label is spelled as a name is, bytes past 0x7f
