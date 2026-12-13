@@ -15,9 +15,6 @@ use std::str::{self, FromStr};
 
 use strum::{Display, EnumString, IntoStaticStr};
 
-/// What a magic constant starts and ends with: `__FILE__`.
-static MAGIC_EDGE: &[u8] = b"__";
-
 /// PHP's keywords, in any case as PHP reads them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display, EnumString, IntoStaticStr)]
 #[strum(serialize_all = "snake_case", ascii_case_insensitive)]
@@ -60,6 +57,9 @@ pub enum Keyword {
     Function,
     Global,
     Goto,
+    /// `__halt_compiler`, after whose statement PHP reads nothing.
+    #[strum(serialize = "__halt_compiler")]
+    HaltCompiler,
     If,
     Implements,
     Include,
@@ -104,6 +104,30 @@ pub enum Literal {
     True,
     False,
     Null,
+}
+
+/// PHP's magic constants, in any case as PHP reads them: `__DIR__` and
+/// `__dir__` are one. Any other name between double underscores is a
+/// name like the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display, EnumString, IntoStaticStr)]
+#[strum(ascii_case_insensitive)]
+pub enum Magic {
+    #[strum(serialize = "__LINE__")]
+    Line,
+    #[strum(serialize = "__FILE__")]
+    File,
+    #[strum(serialize = "__DIR__")]
+    Dir,
+    #[strum(serialize = "__FUNCTION__")]
+    Function,
+    #[strum(serialize = "__CLASS__")]
+    Class,
+    #[strum(serialize = "__TRAIT__")]
+    Trait,
+    #[strum(serialize = "__METHOD__")]
+    Method,
+    #[strum(serialize = "__NAMESPACE__")]
+    Namespace,
 }
 
 /// The types a PHP cast names, in any case: `(int)`, `( STRING )`.
@@ -170,15 +194,10 @@ impl Cast {
     }
 }
 
-/// Whether `name` is spelled as a magic constant is: upper case between
-/// double underscores, `__FILE__`, `__DIR__` and the rest.
+/// Whether `name` is one of PHP's magic constants ([`Magic`]), in any
+/// case: `__FILE__`, `__dir__` and the rest.
 pub fn is_magic(name: impl AsRef<[u8]>) -> bool {
-    let name = name.as_ref();
-    let edge = MAGIC_EDGE.len();
-    name.len() > 2 * edge
-        && name.starts_with(MAGIC_EDGE)
-        && name.ends_with(MAGIC_EDGE)
-        && name[edge..name.len() - edge].iter().all(|c| c.is_ascii_uppercase())
+    str::from_utf8(name.as_ref()).is_ok_and(|text| Magic::from_str(text).is_ok())
 }
 
 /* ===== tests ===== */
@@ -195,12 +214,18 @@ mod tests {
         assert_eq!(Word::of("self"), Word::Keyword(Keyword::SelfName));
         assert_eq!(Keyword::IncludeOnce.to_string(), "include_once");
         assert_eq!(<&str>::from(Keyword::SelfName), "self");
-        for constant in ["true", "False", "NULL", "__FILE__", "__CLASS__", "__NAMESPACE__"] {
+        // a magic constant in any case, as PHP's tokenizer has them
+        for constant in ["true", "False", "NULL", "__FILE__", "__CLASS__", "__NAMESPACE__", "__File__", "__dir__"] {
             assert_eq!(Word::of(constant), Word::Constant, "{constant}");
         }
-        for name in ["wp_head", "strlen", "__", "____", "__construct", "__File__", "__HALT_OFFSET__", "selfish", "", "nul"] {
+        // and no other name between double underscores
+        for name in ["wp_head", "strlen", "__", "____", "__construct", "__FOO__", "__HALT_OFFSET__", "selfish", "", "nul"] {
             assert_eq!(Word::of(name), Word::Name, "{name}");
         }
+        assert_eq!(Word::of("__HALT_Compiler"), Word::Keyword(Keyword::HaltCompiler));
+        assert_eq!(Keyword::HaltCompiler.to_string(), "__halt_compiler");
+        assert_eq!(Magic::Dir.to_string(), "__DIR__");
+        assert!(is_magic(b"__line__") && !is_magic(b"__LINE") && !is_magic(b"\xe9"));
         // a token's bytes, text or not
         assert_eq!(Word::of(b"echo"), Word::Keyword(Keyword::Echo));
         assert_eq!(Word::of(b"\xe9cho"), Word::Name);
