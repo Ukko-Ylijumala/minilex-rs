@@ -22,7 +22,7 @@ use std::mem;
 use memchr::memchr3;
 
 use crate::scan::{
-    BLOCK_CLOSE, BLOCK_OPEN, LINE_COMMENT, block_comment_end, find, find_byte, ident_end,
+    BLOCK_CLOSE, BLOCK_OPEN, LINE_COMMENT, block_comment_end, byte_set, find, find_byte, ident_end,
     is_ident_char, is_ident_start, line_break, space_end, starts_with_ignore_case,
     whitespace,
 };
@@ -1101,17 +1101,6 @@ fn operator_len(b: &[u8]) -> usize {
         | (b'?', b'?', _) | (b'*', b'=' | b'*', _) | (b'/' | b'.' | b'%' | b'^', b'=', _) => 2,
         _ => 0,
     }
-}
-
-/// Which bytes are in `set`, as a table of all 256: made at compile time.
-const fn byte_set(set: &[u8]) -> [bool; 256] {
-    let mut table = [false; 256];
-    let mut k = 0;
-    while k < set.len() {
-        table[set[k] as usize] = true;
-        k += 1;
-    }
-    table
 }
 
 /* ===== tests ===== */

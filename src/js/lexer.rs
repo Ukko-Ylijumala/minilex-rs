@@ -30,16 +30,13 @@ from a table made once for that line (`RegexLine`).
 use memchr::{memchr_iter, memchr3};
 use strum::{EnumIter, EnumString, IntoStaticStr};
 
-use crate::scan::{BLOCK_OPEN, BOM, LINE_COMMENT, block_comment_end};
+use crate::scan::{BLOCK_OPEN, BOM, LINE_COMMENT, block_comment_end, byte_set, has_utf16_bom};
 use crate::token::{Kind, Lexed};
 
 /* ===== consts and statics ===== */
 
 /// `#!` on the first line: the interpreter's, a comment to the language.
 static HASHBANG: &[u8] = b"#!";
-/// The byte order marks of UTF-16, little and big end first: a browser
-/// decodes what follows one as UTF-16 whatever else is declared.
-static BOM_UTF16: [&[u8]; 2] = [b"\xff\xfe", b"\xfe\xff"];
 /// What HTML hides a script from an old browser with: a comment to the
 /// end of the line, in a script.
 static HTML_OPEN: &[u8] = b"<!--";
@@ -326,7 +323,7 @@ pub fn lex_as(text: impl AsRef<[u8]>, goal: Goal) -> Lexed {
            UTF-16 to a browser. Its bytes are lexed all the same, and one
            can be written whose first character opens a template here
            (the low byte of U+4E60 is a backtick) over text that runs. */
-        out: Lexed { tagless: true, transcoded: BOM_UTF16.iter().any(|bom| b.starts_with(bom)), ..Lexed::default() },
+        out: Lexed { tagless: true, transcoded: has_utf16_bom(b), ..Lexed::default() },
         goal,
         prev: Prev::Statement,
         word: None,
@@ -955,17 +952,6 @@ impl RegexLine {
 }
 
 /* ===== names, numbers and operators ===== */
-
-/// The table of the bytes in `set`, for a lookup in place of a search.
-const fn byte_set(set: &[u8]) -> [bool; 256] {
-    let mut table = [false; 256];
-    let mut k = 0;
-    while k < set.len() {
-        table[set[k] as usize] = true;
-        k += 1;
-    }
-    table
-}
 
 impl Lead {
     /// The word `word` spells, by its bytes: a match on them, where a

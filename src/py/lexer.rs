@@ -20,7 +20,7 @@ choice here is CPython's and a test says which.
 use memchr::{memchr, memchr_iter, memchr2};
 
 use crate::py::coding::{built_in, coding, keeps_ascii};
-use crate::scan::{BOM, ident_end, is_ident_start, line_break, whitespace};
+use crate::scan::{BOM, byte_set, ident_end, is_ident_start, line_break, whitespace};
 use crate::token::{Kind, Lexed};
 
 /* ===== consts and statics ===== */
@@ -441,17 +441,6 @@ fn operator_len(b: &[u8]) -> usize {
         | (b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'@' | b'=' | b'!' | b'<' | b'>', b'=', _) => 2,
         _ => 0,
     }
-}
-
-/// Which bytes are in `set`, as a table of all 256: made at compile time.
-const fn byte_set(set: &[u8]) -> [bool; 256] {
-    let mut table = [false; 256];
-    let mut k = 0;
-    while k < set.len() {
-        table[set[k] as usize] = true;
-        k += 1;
-    }
-    table
 }
 
 /* ===== tests ===== */

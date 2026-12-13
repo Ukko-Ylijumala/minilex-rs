@@ -23,6 +23,10 @@ pub(crate) static LINE_COMMENT: &[u8] = b"//";
 /// file, and no part of what the file says.
 pub(crate) static BOM: &[u8] = b"\xef\xbb\xbf";
 
+/// The byte order marks of UTF-16, little and big end first: what follows
+/// one is decoded as UTF-16 whatever else is declared.
+static BOM_UTF16: [&[u8]; 2] = [b"\xff\xfe", b"\xfe\xff"];
+
 /// [`is_ident_char`] of every byte: a name is read through it a byte at a
 /// time, and a lookup is cheaper there than the comparisons.
 static IS_IDENT: [bool; 256] = {
@@ -34,6 +38,23 @@ static IS_IDENT: [bool; 256] = {
     }
     table
 };
+
+/// The table of the bytes in `set`, made at compile time: a lookup in
+/// place of a search, where a set is asked about every byte.
+pub(crate) const fn byte_set(set: &[u8]) -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut k = 0;
+    while k < set.len() {
+        table[set[k] as usize] = true;
+        k += 1;
+    }
+    table
+}
+
+/// Whether `b` opens with a byte order mark of UTF-16.
+pub(crate) fn has_utf16_bom(b: &[u8]) -> bool {
+    BOM_UTF16.iter().any(|bom| b.starts_with(bom))
+}
 
 /// Where the first `needle` at or after `from` starts.
 pub(crate) fn find(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {

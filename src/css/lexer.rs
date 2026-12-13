@@ -20,7 +20,7 @@ use std::str::{self, FromStr};
 use strum::EnumString;
 
 use crate::css::value::unescape;
-use crate::scan::{BLOCK_OPEN, BOM, block_comment_end, space_end};
+use crate::scan::{BLOCK_OPEN, BOM, block_comment_end, has_utf16_bom, space_end};
 use crate::token::{Kind, Lexed};
 
 /* ===== consts and statics ===== */
@@ -33,10 +33,6 @@ static CDC: &[u8] = b"-->";
 /// The name of the one function whose argument is no CSS when it is
 /// unquoted.
 static URL: &[u8] = b"url";
-
-/// The byte order marks of UTF-16, little and big end first: a browser
-/// decodes what follows one as UTF-16 whatever else is declared.
-static BOM_UTF16: [&[u8]; 2] = [b"\xff\xfe", b"\xfe\xff"];
 
 /// What declares a sheet's encoding, byte for byte and at its very
 /// start: no other spelling of it declares anything.
@@ -143,7 +139,7 @@ here (the two bytes of U+2A2F are a slash and a star) that nothing in
 the text the browser reads closes.
 */
 fn is_utf16(b: &[u8]) -> bool {
-    BOM_UTF16.iter().any(|bom| b.starts_with(bom)) || matches!(b, [0, c, ..] | [c, 0, ..] if *c != 0)
+    has_utf16_bom(b) || matches!(b, [0, c, ..] | [c, 0, ..] if *c != 0)
 }
 
 /**
