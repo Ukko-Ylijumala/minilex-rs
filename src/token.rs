@@ -132,13 +132,15 @@ pub struct Lexed {
     /// no opening tag, or PHP's with no tag anywhere (as `eval` reads its
     /// argument).
     pub tagless: bool,
-    /// The text has a second reading that differs from this one: PHP's on
-    /// a host where the doubtful openers open nothing (`php::Tags`),
-    /// JavaScript's as a module, where the HTML-like comments are code
-    /// (`js::Goal`). In CSS, Python and Perl it marks the one shape
-    /// each has that two engines or two versions read differently;
-    /// there the flag is all there is, and the module's docs say which
-    /// reading was made.
+    /// The text has a second reading that differs from this one, and
+    /// which of them is run is not the text's to say: a host's setting
+    /// (PHP's doubtful openers, `php::Tags`), how the text is loaded
+    /// (JavaScript as a script or a module, `js::Goal`), the version or
+    /// the engine that reads it, or what a lexer cannot know (the subs
+    /// and features a Perl file gets from elsewhere, whether `yield` is
+    /// a word). Each module's docs list its shapes and say which reading
+    /// was made; where no second lexing is offered, the flag is all
+    /// there is.
     pub split: bool,
     /// The bytes are not the text the interpreter reads: it decodes them
     /// first (UTF-16, a declared codec that moves ASCII) or drops some

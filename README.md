@@ -12,7 +12,10 @@ The frame is one for every language, and each language is a feature:
 
 - **Tokens.** `Token` is a kind and a byte range (two `u32`), `Kind` is
   one set for all languages, and `Lexed` is the tokens of a text with
-  what the lexer had to recover from. From it: where the code is
+  what the lexer had to recover from (`unknown`, `unterminated`), whether
+  the text has a second reading (`split`) and whether its bytes are the
+  text that is run at all (`transcoded`: UTF-16, a codec that moves
+  ASCII, a NUL in the way). From it: where the code is
   (`code_regions`), where the comments are (`comment_spans`), where the
   strings are (`literal_spans`, and `heredoc_spans` for the ones nobody
   opens by accident).
@@ -88,8 +91,9 @@ The frame is one for every language, and each language is a feature:
   `perl::words` is perl's keywords, for telling `print` from a name.
 
 Input is bytes: a `&str`, or what was read of a file that may not be
-UTF-8. Every delimiter is ASCII, so in UTF-8 text a token starts and
-ends between characters.
+UTF-8. In UTF-8 text a token starts and ends between characters: every
+delimiter is ASCII, but for the ones Perl lets a quoting word take from
+anywhere, and a token ends between characters there as well.
 
 ```rust
 use minilex::Kind;

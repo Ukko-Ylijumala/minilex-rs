@@ -42,8 +42,9 @@ by default:
   a substitution that evaluates read as code.
 
 Input is bytes: a `&str`, or what was read of a file that may not be
-UTF-8. Every delimiter is ASCII, so in UTF-8 text a token starts and
-ends between characters.
+UTF-8. In UTF-8 text a token starts and ends between characters: every
+delimiter is ASCII, but for the ones Perl lets a quoting word take from
+anywhere, and a token ends between characters there as well.
 */
 
 // with no language built in, nothing calls what the lexers share
