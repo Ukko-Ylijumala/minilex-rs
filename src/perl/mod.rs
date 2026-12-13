@@ -183,7 +183,15 @@ it is behind any name the text does not explain: a `/` behind such a
   `use utf8` or without, so a character that is no letter is one too.
   As a quote's delimiter such a character is taken whole (`q «...«`),
   glued to the quoting word too unless it is a letter or a digit
-  (`q«...«` quotes, `qé` is a name).
+  (`q«...«` quotes, `qé` is a name). That is the reading of a perl
+  under `use utf8`. Without it perl quotes with the character's first
+  byte and ends the string at the next such byte; the lexer reads that
+  where the file has no `use utf8` in force and the reading can run,
+  which is where the closing byte stands alone and the text is
+  therefore no UTF-8. A delimiter that is a character past ASCII sets
+  [`Lexed::split`](crate::Lexed::split) in every case: beside the two
+  readings above, a perl with `extra_paired_delimiters` on closes
+  `«` with `»`.
 */
 
 mod lexer;

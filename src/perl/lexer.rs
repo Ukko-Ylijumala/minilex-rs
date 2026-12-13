@@ -93,6 +93,8 @@ const CODE_DEPTH: u32 = 8;
 /// The pragmas that turn features on and off by name.
 static FEATURE: &[u8] = b"feature";
 static EXPERIMENTAL: &[u8] = b"experimental";
+/// The pragma that says the source is UTF-8.
+static UTF8_PRAGMA: &[u8] = b"utf8";
 /// The module that is `use experimental 'signatures'`.
 static EXPERIMENTAL_SIGNATURES: &[u8] = b"experimental::signatures";
 /// What some modules are asked for signatures with (`use Mojo::Base -signatures`).
@@ -119,6 +121,8 @@ const BUNDLE_5_36: Features = Features::of(&[
 const BUNDLE_5_40: Features = BUNDLE_5_36.with(Features::of(&[Feature::Try]));
 const EVERY_FEATURE: Features = BUNDLE_5_40.with(Features::of(&[Feature::Switch, Feature::Defer, Feature::Class]));
 const SIGNATURES: Features = Features::of(&[Feature::Signatures]);
+/// `use utf8` is in force: no feature, but scoped as one is.
+const UTF8: Features = Features(1 << 14);
 /// Signatures are on by a module's word for it (`-signatures`), which
 /// is the word of whatever module the file names.
 const CLAIMED_SIGNATURES: Features = Features(1 << 15);
@@ -236,6 +240,10 @@ struct Delim<'a> {
     open: &'a [u8],
     close: &'a [u8],
 }
+
+/// The second part of a substitution: where it starts and ends between
+/// its delimiters, and those.
+type Replacement<'a> = (usize, usize, Delim<'a>);
 
 /// A line of the text, its end found only as far as it is read: a
 /// look ahead that must not cost the line each time it is made.
@@ -1439,27 +1447,10 @@ impl<'a> Lexer<'a> {
             K::Qx => Kind::Backtick,
             _ => Kind::Regex,
         };
-        let delim = delimiter(b, open);
-        let mut close = self.body_end(open + delim.open.len(), &delim);
-        // the second part of a substitution, between its delimiters
-        let mut replacement = None;
-        if matches!(op, K::S | K::Tr | K::Y)
-            && let Some(first) = close
-        {
-            close = if delim.open == delim.close {
-                let end = self.body_end(first, &delim);
-                replacement = end.map(|end| (first, end - delim.close.len(), delim));
-                end
-            } else {
-                let second = self.past_space(first);
-                let end = (second < b.len()).then(|| self.delimited(second)).flatten();
-                if let Some(end) = end {
-                    let delim = delimiter(b, second);
-                    replacement = Some((second + delim.open.len(), end - delim.close.len(), delim));
-                }
-                end
-            };
-        }
+        let delim = self.opening(open, op);
+        // a character past ASCII delimits by itself or by its first byte, as the perl is that reads it
+        self.out.split |= delimiter(b, open).open.len() > 1;
+        let (close, replacement) = self.quote_ends(open, op, &delim);
         let Some(close) = close else {
             let end = self.unclosed();
             return self.emit(kind, start, end);
@@ -1481,6 +1472,55 @@ impl<'a> Lexer<'a> {
             return self.emit(kind, to, end);
         }
         self.emit(kind, start, end)
+    }
+
+    /**
+    Where the quoting operator `op` closes, its delimiter `delim` at
+    `open`: just past the last closing delimiter, before the flags, or
+    `None` when a part never closes. With it the second part of a
+    substitution or a transliteration, between its delimiters.
+    */
+    fn quote_ends(&self, open: usize, op: Keyword, delim: &Delim<'a>) -> (Option<usize>, Option<Replacement<'a>>) {
+        use Keyword as K;
+        let b = self.b;
+        let close = self.body_end(open + delim.open.len(), delim);
+        let Some(first) = close.filter(|_| matches!(op, K::S | K::Tr | K::Y)) else { return (close, None) };
+        if delim.open == delim.close {
+            let end = self.body_end(first, delim);
+            return (end, end.map(|end| (first, end - delim.close.len(), *delim)));
+        }
+        let second = self.past_space(first);
+        let end = (second < b.len()).then(|| self.delimited(second)).flatten();
+        let replacement = end.map(|end| {
+            let delim = delimiter(b, second);
+            (second + delim.open.len(), end - delim.close.len(), delim)
+        });
+        (end, replacement)
+    }
+
+    /**
+    The delimiter of the quoting operator `op` at `open`. A character
+    past ASCII is the delimiter whole under `use utf8`. Without it perl
+    quotes with the character's first byte, and so does this where
+    that reading can run: where the byte that closes it stands alone.
+    In text that is UTF-8 it never does (the rest of a character
+    follows it, which perl refuses in code), and the character is
+    taken whole there too.
+    */
+    fn opening(&self, open: usize, op: Keyword) -> Delim<'a> {
+        let whole = delimiter(self.b, open);
+        if whole.open.len() > 1 && self.byte_delimited(open, op) { byte_delimiter(self.b, open) } else { whole }
+    }
+
+    /// Whether perl without `use utf8` reads the quoting operator `op`
+    /// with the byte at `open` as its delimiter, and this file has no
+    /// `use utf8` in force.
+    fn byte_delimited(&self, open: usize, op: Keyword) -> bool {
+        if self.features.0 & UTF8.0 != 0 {
+            return false;
+        }
+        let (close, _) = self.quote_ends(open, op, &byte_delimiter(self.b, open));
+        close.is_some_and(|close| !(0x80..0xc0).contains(&self.at(close)))
     }
 
     /**
@@ -1583,8 +1623,9 @@ impl<'a> Lexer<'a> {
            (`q\xff...\xff`, `q«...«`). */
         let ascii = i + b[i..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
         let glued = self.at(ascii) >= 0x80
-            && !is_letter(b, ascii)
-            && Keyword::of(&b[i..ascii]).is_some_and(Keyword::is_quote);
+            && Keyword::of(&b[i..ascii])
+                .filter(|word| word.is_quote())
+                .is_some_and(|word| !is_letter(b, ascii) || self.byte_delimited(ascii, word));
         let end = if glued { ascii } else { ident_end(b, ascii) };
         // a word a feature turns on is a name like any other where the feature is off
         let keyword = Keyword::of(&b[i..end]).filter(|word| feature_of(*word).is_none_or(|f| self.features.has(f)));
@@ -1763,7 +1804,7 @@ impl<'a> Lexer<'a> {
             if pragma == Some(true)
                 && let Some(minor) = version_minor(&b[name..number_end(b, name)])
             {
-                self.set_features(Features::bundle(minor));
+                self.set_features(Features::bundle(minor).with(self.features.without(EVERY_FEATURE.with(CLAIMED_SIGNATURES))));
             }
         } else if let Some(named) = self.forced(end, true, false) {
             end = named;
@@ -1806,6 +1847,10 @@ impl<'a> Lexer<'a> {
         if on && module == CONSTANT {
             return self.constant(from);
         }
+        if module == UTF8_PRAGMA {
+            let features = if on { self.features.with(UTF8) } else { self.features.without(UTF8) };
+            return self.set_features(features);
+        }
         let named = module == FEATURE || module == EXPERIMENTAL;
         if !(named || on) {
             return;
@@ -1833,7 +1878,7 @@ impl<'a> Lexer<'a> {
         features = match listed {
             Some(listed) if on => features.with(listed),
             Some(listed) => features.without(listed),
-            None => Features::default(),
+            None => features.without(EVERY_FEATURE),
         };
         // what perl's own pragma says of signatures is no module's claim
         if listed.is_none_or(|listed| listed.has(Feature::Signatures)) {
@@ -2333,6 +2378,11 @@ fn is_letter(b: &[u8], at: usize) -> bool {
         Err(e) => str::from_utf8(&rest[..e.valid_up_to()]).unwrap_or_default(),
     };
     valid.chars().next().is_some_and(char::is_alphanumeric)
+}
+
+/// The byte at `at` as a delimiter that closes itself.
+fn byte_delimiter(b: &[u8], at: usize) -> Delim<'_> {
+    Delim { open: &b[at..at + 1], close: &b[at..at + 1] }
 }
 
 /// The delimiter at `at` and what closes it: its mirror image for a
@@ -3398,6 +3448,37 @@ mod tests {
         assert!(!check_partition(src).split);
         // a heredoc behind `say` is read as one all the same
         assert_eq!(of_kind("say <<EOF;\nit's\nEOF\n", K::Heredoc), ["<<EOF", "it's\nEOF\n"]);
+    }
+
+    /// A delimiter past ASCII is a character under `use utf8` and a
+    /// byte without, and that it is either is flagged. (PERL-14)
+    #[test]
+    fn a_delimiter_past_ascii_is_a_byte_or_a_character() {
+        let quoted = |raw: &[u8]| {
+            let v = lex(raw);
+            assert_eq!(v.tokens.iter().map(|t| t.len()).sum::<usize>(), raw.len());
+            (v.tokens.iter().find(|t| t.kind == K::SingleQuoted).map(|t| t.of(raw).to_vec()), v.split)
+        };
+        // the byte that closes stands alone: perl without `use utf8` ends the string there
+        let raw = b"my $x = q \xc2\xab a \xc2; print 1; # \xc2\xab\n";
+        assert_eq!(quoted(raw), (Some(b"q \xc2\xab a \xc2".to_vec()), true));
+        // with it the character closes
+        let raw = b"use utf8; my $x = q \xc2\xab a \xc2; print 1; # \xc2\xab\n";
+        assert_eq!(quoted(raw).0, Some(raw[18..raw.len() - 1].to_vec()));
+        let raw = b"{ use utf8; } my $x = q \xc2\xab a \xc2; print 1; # \xc2\xab\n";
+        assert_eq!(quoted(raw).0, Some(b"q \xc2\xab a \xc2".to_vec()));
+        // glued to the word, a letter's first byte quotes too where it can
+        assert_eq!(quoted(b"q\xc3\xa9 a \xc3; 1"), (Some(b"q\xc3\xa9 a \xc3".to_vec()), true));
+        assert_eq!(quoted(b"use utf8; q\xc3\xa9 a \xc3; 1").0, None);
+        // in text that is UTF-8 the byte reading cannot run, and the character is the delimiter
+        for src in ["q \u{ab}a\u{bb}b\u{ab} 1", "use utf8; q \u{ab}a\u{bb}b\u{ab} 1", "s\u{ab}a\u{ab}b\u{ab}g"] {
+            let v = check_partition(src);
+            assert!(v.split && !v.unterminated, "{src}");
+            assert_eq!(v.tokens.iter().filter(|t| matches!(t.kind, K::SingleQuoted | K::Regex)).count(), 1, "{src}");
+        }
+        // a byte that is no character has one reading
+        assert!(!lex(b"q\xff#\xff; 1").split);
+        assert!(!check_partition("q\u{e9}a\u{e9}; q{a}; m/\u{ab}/").split);
     }
 
     /// Without signatures the parentheses behind a sub's name are one
