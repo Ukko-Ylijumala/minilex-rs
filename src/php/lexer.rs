@@ -135,6 +135,9 @@ struct Lexer<'a> {
     doubt: Option<usize>,
     /// On a line behind a `#[`, which is a comment to PHP 7.
     attribute: bool,
+    /// The last search for a tag from markup: where it started, and the
+    /// tag it found.
+    next_tag: Option<(usize, Option<usize>)>,
 }
 
 /* ===== the lexer ===== */
@@ -168,7 +171,7 @@ pub fn lex_as(text: impl AsRef<[u8]>, tags: Tags) -> Lexed {
         return Lexed::unaddressable();
     }
     let may_script = has_script_tag(b);
-    let mut lexer = Lexer { b, out: Lexed::default(), tags, may_script, script: false, doubt: None, attribute: false };
+    let mut lexer = Lexer { b, out: Lexed::default(), tags, may_script, script: false, doubt: None, attribute: false, next_tag: None };
     lexer.out.reserve(b.len() / BYTES_PER_TOKEN);
     lexer.out.tagless = !may_script && find(b, 0, OPEN_TAG).is_none();
     lexer.run()
@@ -210,10 +213,7 @@ impl Lexer<'_> {
            return to markup, a template of twenty thousand `?>...<?php`
            transitions takes minutes. A tag holds no `<`, so one that
            starts before the `<?` also ends before it. */
-        let tag = match self.tags.short() {
-            true => find(b, i, OPEN_TAG),
-            false => find_real_open(b, i, n).map(|(at, _)| at),
-        };
+        let tag = self.tag_from(i);
         let script = match self.may_script && self.tags.script() {
             true => find_script_open(&b[..tag.unwrap_or(n)], i),
             false => None,
@@ -237,6 +237,28 @@ impl Lexer<'_> {
             self.doubt = Some(open + len);
         }
         Step::Code(open + len)
+    }
+
+    /**
+    Where the next tag this reading takes starts, at or after `i`. The
+    answer is kept until the walk has passed it: a script element that
+    comes first leaves the tag where it was, and looked for again behind
+    each of them, a text of many script elements and no `<?` costs its
+    whole length at every one.
+    */
+    fn tag_from(&mut self, i: usize) -> Option<usize> {
+        if let Some((from, found)) = self.next_tag
+            && from <= i
+            && found.is_none_or(|at| at >= i)
+        {
+            return found;
+        }
+        let found = match self.tags.short() {
+            true => find(self.b, i, OPEN_TAG),
+            false => find_real_open(self.b, i, self.b.len()).map(|(at, _)| at),
+        };
+        self.next_tag = Some((i, found));
+        found
     }
 
     /// The one token of code at `i`.
@@ -1018,8 +1040,11 @@ mod tests {
             ("", "<?php //?>"),
             ("", "<?php #?>"),
             ("<?php ", "// ? ? ?>\n<?php"),
+            // script elements with no `<?` behind them (PHP-8)
+            ("x", "<script language=php>a</script>"),
+            ("x", "<script language=php>a?>"),
         ] {
-            for tags in [Tags::Any, Tags::Real] {
+            for tags in [Tags::Any, Tags::Short, Tags::Script, Tags::Real] {
                 let text = format!("{head}{}", unit.repeat(1_000_000 / unit.len()));
                 let t0 = Instant::now();
                 let v = lex_as(&text, tags);
