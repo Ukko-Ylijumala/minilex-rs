@@ -34,6 +34,8 @@ static SCRIPT_OPEN: &[u8] = b"<script";
 static SCRIPT_CLOSE: &[u8] = b"</script>";
 static SCRIPT_ATTR: &[u8] = b"language";
 static HEREDOC: &[u8] = b"<<<";
+/// How a git conflict marker opens: `<<<<<<< HEAD`.
+static CONFLICT: &[u8] = b"<<<<<<<";
 /// `#[` opens an attribute (PHP 8), which is code and no comment.
 static ATTRIBUTE: &[u8] = b"#[";
 /// The statement after which PHP reads nothing, in any case.
@@ -265,13 +267,15 @@ impl Lexer<'_> {
             self.out.push(kind, i, end);
             return Step::Code(end);
         }
-        /* `<<<` opens a heredoc only where a fourth `<` does not precede
-           it. `<<<<<<< HEAD` is a git conflict marker: a parse error to
-           PHP, and read as a heredoc whose label never comes it would
-           swallow the rest of a file left in mid-merge as one string. */
+        /* `<<<` opens a heredoc anywhere but in a git conflict marker.
+           `<<<<<<< HEAD` is a parse error to PHP, and read as a heredoc
+           whose label never comes it would swallow the rest of a file
+           left in mid-merge as one string. Nothing wider is refused: a
+           `<` before the `<<<` is a shift by a heredoc (`1<<<<<X`), which
+           PHP runs. */
         let mut cut = false;
         if rest.starts_with(HEREDOC)
-            && i.checked_sub(1).is_none_or(|before| b[before] != b'<')
+            && !in_conflict_marker(b, i)
             && let Some((end, nowdoc)) = heredoc_end(b, i, &mut cut)
         {
             self.out.unterminated |= end >= n || cut;
@@ -466,6 +470,23 @@ fn find_real_open(b: &[u8], from: usize, to: usize) -> Option<(usize, usize)> {
         i = at + OPEN_TAG.len();
     }
     None
+}
+
+/**
+Whether the `<<<` at `at` lies in a git conflict marker: seven `<` at the
+start of a line, with white space or the text's end behind them. PHP
+reads those as two shifts and a heredoc's opener, which no expression
+is, so no file that runs is read differently for this.
+*/
+fn in_conflict_marker(b: &[u8], at: usize) -> bool {
+    let marker = |start: usize| {
+        start.checked_sub(1).is_none_or(|before| matches!(b[before], b'\n' | b'\r'))
+            && b[start..].starts_with(CONFLICT)
+            && b.get(start + CONFLICT.len()).is_none_or(u8::is_ascii_whitespace)
+    };
+    // the marker's last `<<<` starts this far into it
+    let reach = CONFLICT.len() - HEREDOC.len();
+    (at.saturating_sub(reach)..=at).any(marker)
 }
 
 /* ===== comments and the halt ===== */
@@ -1367,6 +1388,20 @@ mod tests {
         // the real thing still lexes as one
         let h = lex("<?php $t = <<<TPL\n a\nTPL;\n");
         assert!(h.tokens.iter().any(|t| t.kind == Kind::Heredoc));
+        /* and so does one behind a shift, which is no marker (PHP 8.3
+           runs both of these): read as operators and a name, the body
+           is code and its comment opener hides what follows the label */
+        for src in [
+            "<?php\n$a = 0 && 1<<<<<X\n/*\nX;\nsystem($_GET[0]); /* */\n",
+            "<?php\n$a = 1\n<<<<<X\n/*\nX;\nsystem($_GET[0]); /* */\n",
+        ] {
+            let v = check_partition(src);
+            assert!(kinds(src).contains(&(Kind::Heredoc, "<<<X\n/*\nX")), "{:?}", kinds(src));
+            assert!(v.code_view(src).text.contains("system") && !v.unterminated, "{src:?}");
+        }
+        // the marker is seven at the start of a line, wherever the label would stand
+        let k = kinds("<?php\n<<<<<<< X\n$b;\nX;\n");
+        assert!(!k.iter().any(|(kind, _)| kind.is_heredoc()), "{k:?}");
     }
 
     /**
