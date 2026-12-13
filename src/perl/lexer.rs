@@ -2509,7 +2509,8 @@ fn heredoc_name(quoted: &[u8], quote: u8) -> Cow<'_, [u8]> {
 /**
 Just past the line that ends the heredoc whose body starts at `from`:
 the line that is `label` and nothing else, behind white space when the
-heredoc is an indented one. `None` when no line is.
+heredoc is an indented one, whose name may start with white space of
+its own (`<<~" A"`). `None` when no line is.
 */
 fn heredoc_end(b: &[u8], from: usize, label: &[u8], indented: bool) -> Option<usize> {
     let mut at = from;
@@ -2517,10 +2518,11 @@ fn heredoc_end(b: &[u8], from: usize, label: &[u8], indented: bool) -> Option<us
         let line = newline(b, at);
         let mut text = &b[at..line];
         text = text.strip_suffix(b"\r").unwrap_or(text);
-        if indented {
-            text = &text[text.iter().take_while(|&&c| c == b' ' || c == b'\t').count()..];
-        }
-        if text == label {
+        let ends = match text.strip_suffix(label) {
+            Some(indent) => indent.is_empty() || (indented && indent.iter().all(|&c| c == b' ' || c == b'\t')),
+            None => false,
+        };
+        if ends {
             return Some((line + 1).min(b.len()));
         }
         at = line + 1;
@@ -2925,6 +2927,11 @@ mod tests {
         assert_eq!(of_kind("print << \"X Y\";\na\nX Y\n1", K::Heredoc), ["<< \"X Y\"", "a\nX Y\n"]);
         assert_eq!(of_kind("print <<\"\";\na\n\n1", K::Heredoc), ["<<\"\"", "a\n\n"]);
         assert_eq!(of_kind("print <<EOF;\r\na\r\nEOF\r\n1", K::Heredoc), ["<<EOF", "a\r\nEOF\r\n"]);
+        // an indented one's name may start with white space of its own (PERL-16)
+        let src = "print <<~\" A\";\n  text\n   A\nprint 1;\n";
+        assert_eq!(of_kind(src, K::Heredoc), ["<<~\" A\"", "  text\n   A\n"]);
+        assert_eq!(of_kind("print <<~\" A\";\n  x A\n A\n1;", K::Heredoc)[1], "  x A\n A\n");
+        assert!(!check_partition(src).unterminated);
         // the end of the text ends the last line
         assert_eq!(of_kind("print <<EOF;\na\nEOF", K::Heredoc), ["<<EOF", "a\nEOF"]);
         // a name indented is no end, unless the heredoc is
