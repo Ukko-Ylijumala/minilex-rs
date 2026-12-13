@@ -248,6 +248,22 @@ struct Delim<'a> {
     close: &'a [u8],
 }
 
+/// Whether a delimiter of `delim` stands behind a backslash in `text`.
+fn has_escaped(text: &[u8], delim: &Delim<'_>) -> bool {
+    let mut at = 0;
+    while let Some(k) = memchr(b'\\', &text[at..]) {
+        let next = &text[at + k + 1..];
+        if next.starts_with(delim.open) || next.starts_with(delim.close) {
+            return true;
+        }
+        at += k + 2;
+        if at >= text.len() {
+            break;
+        }
+    }
+    false
+}
+
 /// The second part of a substitution: where it starts and ends between
 /// its delimiters, and those.
 type Replacement<'a> = (usize, usize, Delim<'a>);
@@ -302,6 +318,9 @@ struct Lexer<'a> {
     depth: u32,
     /// The walk is in the arguments of a format, where no other starts.
     in_format: bool,
+    /// The delimiters of the substitution whose code the walk is in,
+    /// where they stand escaped in that code.
+    escaped: Option<Delim<'a>>,
     /// The features the pragmas read so far have turned on.
     features: Features,
     /// The package the walk is in.
@@ -364,6 +383,7 @@ pub fn lex(text: impl AsRef<[u8]>) -> Lexed {
         no_angle: (0, 0),
         depth: 0,
         in_format: false,
+        escaped: None,
         features: Features::default(),
         package: MAIN,
         scopes: Vec::new(),
@@ -414,9 +434,17 @@ impl<'a> Lexer<'a> {
     substitution that evaluates it (`s{...}{ code }e`). The code is a
     text of its own to perl, read after the substitution has been cut
     out of the file, so what does not close in it ends with it.
+
+    `escaped` is the substitution's delimiters where one stands escaped
+    in the code. perl takes that backslash out before it reads the
+    code, so the bytes lexed here are not quite its program: the
+    backslash is a token of its own where it stands between tokens,
+    and [`Lexed::split`] says that inside one (`"\/"`) the two differ.
     */
-    fn code(&mut self, from: usize, to: usize) {
+    fn code(&mut self, from: usize, to: usize, escaped: Option<Delim<'a>>) {
         let whole = self.b;
+        let outer = mem::replace(&mut self.escaped, escaped);
+        self.out.split |= escaped.is_some();
         let expect = self.expect;
         let brackets = mem::take(&mut self.brackets);
         let (my, signature) = (self.my, self.signature.take());
@@ -431,6 +459,7 @@ impl<'a> Lexer<'a> {
         self.walk(from);
         self.step += 1;
         self.depth -= 1;
+        self.escaped = outer;
         self.b = whole;
         self.expect = expect;
         self.brackets = brackets;
@@ -665,6 +694,15 @@ impl<'a> Lexer<'a> {
             return self.parameter(i);
         }
         let c = self.b[i];
+        /* A backslash before a delimiter of the substitution this code
+           is in is not in the code perl reads: it is a token, and
+           nothing is expected behind it that was not before. */
+        if c == b'\\'
+            && let Some(delim) = self.escaped
+            && (self.b[i + 1..].starts_with(delim.open) || self.b[i + 1..].starts_with(delim.close))
+        {
+            return self.emit(Kind::Punct, i, i + 1);
+        }
         match c {
             b'$' => self.dollar(i),
             b'@' => self.array(i),
@@ -1543,11 +1581,12 @@ impl<'a> Lexer<'a> {
         if op == K::S
             && b[close..end].contains(&EVAL_FLAG)
             && let Some((from, to, delim)) = replacement
-            && self.is_code(from, to, &delim)
+            && self.is_code(from, to)
         {
             self.interpolation(start, from);
             self.emit(kind, start, from);
-            self.code(from, to);
+            let escaped = has_escaped(&self.b[from..to], &delim).then_some(delim);
+            self.code(from, to, escaped);
             self.expect = Expect::Operator;
             return self.emit(kind, to, end);
         }
@@ -1656,25 +1695,16 @@ impl<'a> Lexer<'a> {
 
     /**
     Whether the replacement `from..to` of a substitution with the `e`
-    flag is lexed as code. It is not when a delimiter stands escaped in
-    it, for then the code perl reads is not the bytes of the file; nor
-    when it holds only white space, nor past [`CODE_DEPTH`] substitutions
-    inside each other.
+    flag is lexed as code. It is not when it holds only white space,
+    nor past [`CODE_DEPTH`] substitutions inside each other: code left
+    in its token there is said by [`Lexed::split`].
     */
-    fn is_code(&self, from: usize, to: usize, delim: &Delim<'_>) -> bool {
-        let text = &self.b[from..to];
-        let mut at = 0;
-        while let Some(k) = memchr(b'\\', &text[at..]) {
-            let next = &text[at + k + 1..];
-            if next.starts_with(delim.open) || next.starts_with(delim.close) {
-                return false;
-            }
-            at += k + 2;
-            if at >= text.len() {
-                break;
-            }
+    fn is_code(&mut self, from: usize, to: usize) -> bool {
+        if !self.b[from..to].iter().any(|&c| !is_space(c)) {
+            return false;
         }
-        self.depth < CODE_DEPTH && text.iter().any(|&c| !is_space(c))
+        self.out.split |= self.depth >= CODE_DEPTH;
+        self.depth < CODE_DEPTH
     }
 
     /// Just past what closes the delimiter at `open`; `None` when
@@ -2931,14 +2961,24 @@ mod tests {
         let v = check_partition("s{a}{ \"b }e; 1;");
         assert!(v.unterminated);
         assert_eq!(texts("s{a}{ \"b }e; 1;"), ["s{a}{", "\"b ", "}e", ";", "1", ";"]);
-        // without the flag, and with a delimiter escaped in it, the replacement stays in the token
-        assert_eq!(texts("s/a/b/g; s/a/\"\\/\"/e; s{a}{}e;"), ["s/a/b/g", ";", "s/a/\"\\/\"/e", ";", "s{a}{}e", ";"]);
+        // without the flag, and empty, the replacement stays in the token
+        assert_eq!(texts("s/a/b/g; s{a}{}e;"), ["s/a/b/g", ";", "s{a}{}e", ";"]);
+        assert!(!check_partition("s/a/b/g; s{a}{}e; s{a}{ f(\\$x) }e").split);
+        // a delimiter escaped in the code leaves it code, and is said (PERL-19)
+        let src = "$_ = \"a\"; s{a}{ print \"after\\n\"; 1 # \\}\n }e;\n";
+        assert!(check_partition(src).split);
+        assert_eq!(texts(src)[4..], ["s{a}{", "print", "\"after\\n\"", ";", "1", "# \\}", "}e", ";"]);
+        assert_eq!(texts("s/a/\"\\/\" . f()/e;"), ["s/a/", "\"\\/\"", ".", "f", "(", ")", "/e", ";"]);
+        // the backslash is not in perl's code: behind it the `/` divides as it would without
+        assert_eq!(texts("s/a/4 \\/ 2/e; 1 / 2"), ["s/a/", "4", "\\", "/", "2", "/e", ";", "1", "/", "2"]);
+        assert_eq!(of_kind("s/a/f(\\$x) \\/ 2/e", K::Regex), ["s/a/", "/e"]);
         // a value has ended behind it
         assert_eq!(of_kind("s/a/1/e / 2 / 3", K::Regex), ["s/a/", "/e"]);
         // only so deep
         let deep = format!("{}1{}", "s{a}{".repeat(20), "}e".repeat(20));
         let v = check_partition(&deep);
         assert!(!v.unterminated);
+        assert!(v.split, "code left in a token is said");
         assert_eq!(v.tokens.len(), CODE_DEPTH as usize * 2 + 1);
     }
 

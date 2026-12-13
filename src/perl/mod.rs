@@ -96,11 +96,19 @@ they interpolate is not followed: the code of `"@{[ f() ]}"` and of
 read out of a quoting construct is the replacement of `s///e`, which is
 nothing but code.
 
-It stays in the token there too in three cases: where a delimiter
-stands escaped in the replacement (`s/a/"\/"/e`), since perl takes the
-backslash out before it reads the code and the bytes of the file are
-then not the program; where the code is deeper than eight substitutions
-inside each other; and where the replacement is empty.
+It stays in the token there too where the code is deeper than eight
+substitutions inside each other, which sets
+[`Lexed::split`](crate::Lexed::split), and where the replacement is
+empty.
+
+Where a delimiter stands escaped in the replacement (`s/a/"\/"/e`),
+perl takes the backslash out before it reads the code, and the bytes
+of the file are then not quite the program. The code is lexed all the
+same: such a backslash between two tokens is a
+[`Kind::Punct`](crate::Kind::Punct) of its own that changes nothing
+behind it, one inside a string or a comment stays in that token, and
+[`Lexed::split`](crate::Lexed::split) is set, for the two texts can
+differ in where a token ends.
 
 A heredoc named in the code a literal interpolates (`"@{[ <<A ]}"`)
 takes its body from the lines of that literal, or, when the literal has
