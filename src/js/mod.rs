@@ -67,6 +67,19 @@ UTF-16 is lexed as the bytes it is, and
 [`Lexed::transcoded`](crate::Lexed::transcoded) says that the browser
 reads another text: decode it, and lex that.
 
+A script without a mark is decoded by the `charset` of its `<script>`
+or its header, else by its page's encoding, and none of that is in the
+bytes. Under an encoding other than UTF-8 the browser's text can part
+from the lexer's in two ways, and the caller who knows the encoding has
+to decode first:
+
+- In GBK, Big5 and Shift_JIS the second byte of a character may be a
+  backslash: `'\x81\'` is a closed string of one character there, and
+  an escaped quote here.
+- The bytes of U+2028 and U+2029 end a line here. In a single-byte
+  encoding they are three characters, and a `//` comment goes on past
+  them.
+
 JSX and TypeScript's type syntax are not known here: such a file is
 lexed as the JavaScript it nearly is.
 */
