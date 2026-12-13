@@ -41,7 +41,7 @@ use memchr::{memchr, memchr2, memchr3};
 
 use super::words::{Class, Keyword, Operand};
 use crate::scan::{BOM, find_byte, ident_end, is_ident_char, is_ident_start, newline};
-use crate::token::{Kind, Lexed, Token};
+use crate::token::{Kind, Lexed, Span, Token};
 
 /* ===== consts and statics ===== */
 
@@ -422,6 +422,16 @@ impl<'a> Lexer<'a> {
     /// no white space stands before is not one where this is asked.
     fn past_space(&self, i: usize) -> usize {
         if is_space(self.at(i)) { self.peek(i) } else { i }
+    }
+
+    /// `from..to` less the bodies of heredocs that lie in it: the
+    /// stretch before them and the one behind, either of which may be
+    /// empty.
+    fn around_gap(&self, from: usize, to: usize) -> (Span, Span) {
+        match self.gap {
+            Some((start, end)) if start < to && end > from => ((from, start.max(from)), (end.min(to), to)),
+            _ => ((from, to), (to, to)),
+        }
     }
 
     /// Counts a bracket opened or closed in a signature's default.
@@ -1588,14 +1598,40 @@ impl<'a> Lexer<'a> {
     the characters of a prototype they are one, or a signature of
     nameless parameters, which reads the same: each character is a token
     of its own. Anything else is a signature, lexed as the code it is.
+
+    The parentheses may close on a later line, and then behind the
+    bodies of the heredocs this line named, which are no part of them.
     */
     fn prototype(&mut self, open: usize) -> (usize, Proto) {
         let b = self.b;
-        let close = open + 1 + b[open + 1..].iter().take_while(|&&c| PROTOTYPE.contains(&c) || is_space(c)).count();
+        let mut close = open + 1;
+        loop {
+            if let Some((start, end)) = self.gap
+                && close == start
+                && start < b.len()
+            {
+                close = end;
+            }
+            let c = self.at(close);
+            // a backslash keeps the parenthesis behind it open
+            if !(PROTOTYPE.contains(&c) || is_space(c)) || (c == b'\\' && self.at(close + 1) == b')') {
+                break;
+            }
+            close += 1;
+        }
         if self.at(close) != b')' {
             self.signature = Some(Signature { parameter: true, nest: 0 });
             return (self.emit(Kind::Punct, open, open + 1), Proto::List);
         }
+        let (before, behind) = self.around_gap(open + 1, close);
+        let inside = b[before.0..before.1].iter().chain(&b[behind.0..behind.1]);
+        let mut first = inside.filter(|c| !is_space(**c)).skip_while(|c| **c == b';');
+        let proto = match first.next() {
+            None => Proto::Nullary,
+            Some(b'&') => Proto::Block,
+            Some(b'*') => Proto::Glob,
+            Some(_) => Proto::List,
+        };
         let mut at = open;
         while at <= close {
             at = self.space(at);
@@ -1603,13 +1639,6 @@ impl<'a> Lexer<'a> {
                 at = self.emit(Kind::Punct, at, at + 1);
             }
         }
-        let mut first = b[open + 1..close].iter().filter(|c| !is_space(**c)).skip_while(|c| **c == b';');
-        let proto = match first.next() {
-            None => Proto::Nullary,
-            Some(b'&') => Proto::Block,
-            Some(b'*') => Proto::Glob,
-            Some(_) => Proto::List,
-        };
         (close + 1, proto)
     }
 
@@ -2601,6 +2630,23 @@ mod tests {
         // a prototype is its characters, one token each
         assert_eq!(texts("sub f($$;\\@) { 1 }"), ["sub", "f", "(", "$", "$", ";", "\\", "@", ")", "{", "1", "}"]);
         assert_eq!(of_kind("sub f($$) { } sub g ($;$) { } sub h(\\[$@%]) { }", K::Variable), [""; 0]);
+        // one that closes behind the body of a heredoc steps over it (PERL-5)
+        let src = "print <<A; sub f(\n) ; '\nA\n) { 1 } print 1; # '\n";
+        assert_eq!(
+            code(src)[2..11],
+            [
+                (K::Punct, ";"),
+                (K::Ident, "sub"),
+                (K::Ident, "f"),
+                (K::Punct, "("),
+                (K::Heredoc, ") ; '\nA\n"),
+                (K::Punct, ")"),
+                (K::Punct, "{"),
+                (K::Number, "1"),
+                (K::Punct, "}"),
+            ]
+        );
+        assert_eq!(of_kind(src, K::LineComment), ["# '"]);
         // a signature is code: names, defaults, and a pattern in a default
         assert_eq!(
             code("sub h($x, $y = /2/, @r) { 3 }")[3..10],
