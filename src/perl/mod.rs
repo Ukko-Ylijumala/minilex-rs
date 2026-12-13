@@ -14,7 +14,10 @@ comment is where perl has one and a string ends where perl ends it.
 
 - **Comments.** `#` to the end of its line, where a token could start:
   not in `$#array`, not as the delimiter of a quoting word it is glued
-  to (`q#...#`), not inside a pattern. The `#!` line is one.
+  to (`q#...#`), not inside a pattern. The `#!` line is one. A line
+  ends at its line feed; behind the name of a heredoc perl takes a
+  carriage return for a line's end as well, and so does the lexer
+  there.
 - **Documentation.** POD is one
   [`Kind::BlockComment`](crate::Kind::BlockComment): from a line that
   starts with `=` and a letter, where a statement could start, through

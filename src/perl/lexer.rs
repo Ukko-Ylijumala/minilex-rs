@@ -40,7 +40,7 @@ use memchr::memmem;
 use memchr::{memchr, memchr2, memchr3};
 
 use super::words::{Class, Keyword, Operand};
-use crate::scan::{BOM, find_byte, ident_end, is_ident_char, is_ident_start, newline};
+use crate::scan::{BOM, find_byte, ident_end, is_ident_char, is_ident_start, line_break, newline};
 use crate::token::{Kind, Lexed, Span, Token};
 
 /* ===== consts and statics ===== */
@@ -197,6 +197,9 @@ struct Lexer<'a> {
     /// The bodies of those heredocs, to be given when the gap is
     /// reached.
     bodies: Vec<Token>,
+    /// From the end of the last heredoc's name to the end of its line:
+    /// there a carriage return breaks the line as a line feed does.
+    cr_line: (usize, usize),
     /// A stretch of a line known to hold no `>`.
     no_angle: (usize, usize),
     /// How many substitutions' code the walk is inside.
@@ -244,6 +247,7 @@ pub fn lex(text: impl AsRef<[u8]>) -> Lexed {
         subs: HashMap::new(),
         gap: None,
         bodies: Vec::new(),
+        cr_line: (0, 0),
         no_angle: (0, 0),
         depth: 0,
     };
@@ -391,7 +395,7 @@ impl<'a> Lexer<'a> {
                     let breaks = b[at..end].iter().any(|&c| c == b'\n' || c == b'\r');
                     at = self.emit(if breaks { Kind::Newline } else { Kind::Whitespace }, at, end);
                 }
-                Some(b'#') => at = self.emit(Kind::LineComment, at, comment_end(b, at)),
+                Some(b'#') => at = self.emit(Kind::LineComment, at, self.comment_end(at)),
                 _ => return at,
             }
         }
@@ -412,10 +416,25 @@ impl<'a> Lexer<'a> {
                         i = to;
                     }
                 }
-                Some(b'#') => i = newline(b, i),
+                Some(b'#') => i = self.comment_end(i),
                 _ => return i,
             }
         }
+    }
+
+    /**
+    Where the comment at `at` ends: before its line break. Behind the
+    name of a heredoc perl rewrites the rest of the line, every carriage
+    return to a line feed (`scan_heredoc`, where `PERL_STRICT_CR` is not
+    set), so there a carriage return alone ends a comment too.
+    */
+    fn comment_end(&self, at: usize) -> usize {
+        if self.in_cr_line(at) { line_break(self.b, at) } else { comment_end(self.b, at) }
+    }
+
+    /// Whether `i` is on the rest of a line behind a heredoc's name.
+    fn in_cr_line(&self, i: usize) -> bool {
+        self.cr_line.0 <= i && i < self.cr_line.1
     }
 
     /// Past the white space at `i`, and the comments in it: a `#` that
@@ -958,7 +977,11 @@ impl<'a> Lexer<'a> {
             return self.op(i, 2, Expect::Term);
         }
         // perl takes a byte order mark off the first line before it reads it
-        let line_start = i == 0 || b[i - 1] == b'\n' || (i == BOM.len() && b.starts_with(BOM));
+        let line_start = i == 0
+            || b[i - 1] == b'\n'
+            || (i == BOM.len() && b.starts_with(BOM))
+            // which a carriage return starts behind the name of a heredoc
+            || (b[i - 1] == b'\r' && self.in_cr_line(i - 1));
         if self.expect == Expect::State && line_start && next.is_ascii_alphabetic() {
             return self.pod(i);
         }
@@ -1073,6 +1096,8 @@ impl<'a> Lexer<'a> {
         };
         self.emit(kind, i, end);
         self.expect = Expect::Operator;
+        // the line's end is looked for once, however many heredocs it names
+        self.cr_line = (end, if self.in_cr_line(end) { self.cr_line.1 } else { newline(b, end) });
         // the body: behind the bodies this line already has, or on the next line
         let from = match self.gap {
             Some((_, to)) => to,
@@ -2340,6 +2365,13 @@ mod tests {
                 (K::Ident, "z"),
             ]
         );
+        /* behind the name, a carriage return breaks the line: it ends a
+           comment, and documentation may start behind it (PERL-8) */
+        let src = "print <<A; # c\rprint 1;\nbody\nA\n";
+        assert_eq!(texts(src), ["print", "<<A", ";", "# c", "print", "1", ";", "body\nA\n"]);
+        let src = "print <<A;\r=pod\nbody\nA\nprint 0;\n=cut\nprint 1;\n";
+        assert_eq!(texts(src), ["print", "<<A", ";", "=pod\n", "body\nA\n", "print 0;\n=cut", "print", "1", ";"]);
+        assert_eq!(of_kind("1; # c\rprint 1;\n", K::LineComment), ["# c\rprint 1;"]);
         // a name perl does not know takes one too, where a shift would make no sense
         assert_eq!(
             of_kind("croak <<EOF if $x;\nit's\nEOF\ncarp << \"A\";\nb\nA\n", K::Heredoc),
