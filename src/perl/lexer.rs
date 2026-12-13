@@ -1714,8 +1714,16 @@ impl<'a> Lexer<'a> {
                 _ => self.name(i, end),
             };
         }
+        /* Before `=>` a word is a string. perl looks for the `=>` past
+           line breaks and comments, but for the two words that end the
+           program, which it looks behind on their own line only. */
+        let arrow = if matches!(keyword, Some(Keyword::EndMarker | Keyword::DataMarker)) {
+            end + b[end..].iter().take_while(|&&c| is_space(c) && c != b'\n').count()
+        } else {
+            self.peek(end)
+        };
         // a quoting operator takes a `#` right behind it as its delimiter
-        if !(quote && self.at(end) == b'#') && self.starts(self.peek(end), FAT_COMMA) {
+        if !(quote && self.at(end) == b'#') && self.starts(arrow, FAT_COMMA) {
             self.expect = Expect::Operator;
             return self.emit(Kind::Ident, i, end);
         }
@@ -3008,6 +3016,10 @@ mod tests {
         assert_eq!(code("__END__"), [(K::Ident, "__END__")]);
         // a name before `=>`, a string's text and a method are no marker
         assert_eq!(of_kind("(__END__ => 1); '__END__'; $o->__DATA__; 1", K::Dead), [""; 0]);
+        // nor is one with its `=>` on the same line; on a later line perl has stopped reading (PERL-17)
+        assert_eq!(of_kind("(__DATA__ \t=> 1); 1", K::Dead), [""; 0]);
+        assert_eq!(code("my %h = (__END__\n=> 1); print 1;\n")[5], (K::Dead, "\n=> 1); print 1;\n"));
+        assert_eq!(of_kind("(print # c\n => 1, __END__ # c\n => 1)", K::Dead), [" # c\n => 1)"]);
         // control-D and control-Z end the text where they stand as code
         assert_eq!(code("1;\u{4} 'x")[2], (K::Dead, "\u{4} 'x"));
         assert_eq!(code("1;\u{1a}2")[2], (K::Dead, "\u{1a}2"));
