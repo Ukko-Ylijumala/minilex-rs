@@ -9,8 +9,8 @@ put together with `.` comes to. For a reader that follows a
 use std::path::PathBuf;
 
 /**
-PHP's `dirname()`: the parent, `/` for a path at the top, `.` for a bare
-name.
+PHP's `dirname()`: the parent, `/` for a path at the top however many
+slashes it starts with, `.` for a bare name, and nothing for no path.
 
 ```
 use minilex::php::path::dirname;
@@ -23,11 +23,12 @@ assert_eq!(dirname("wp-config.php"), ".");
 pub fn dirname(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() {
-        return if path.starts_with('/') { "/".into() } else { ".".into() };
+        return if path.starts_with('/') { "/".into() } else { String::new() };
     }
-    match trimmed.rfind('/') {
-        Some(0) => "/".into(),
-        Some(i) => trimmed[..i].trim_end_matches('/').to_string(),
+    match trimmed.rfind('/').map(|i| trimmed[..i].trim_end_matches('/')) {
+        // only slashes stand before the name: `/name`, `//name`
+        Some("") => "/".into(),
+        Some(parent) => parent.to_string(),
         None => ".".into(),
     }
 }
@@ -83,7 +84,11 @@ mod tests {
         assert_eq!(dirname("//"), "/");
         assert_eq!(dirname("a/b"), "a");
         assert_eq!(dirname("file.php"), ".");
-        assert_eq!(dirname(""), ".");
+        assert_eq!(dirname(""), "");
+        assert_eq!(dirname("//wp-config.php"), "/");
+        assert_eq!(dirname("///a//"), "/");
+        assert_eq!(dirname("a//b"), "a");
+        assert_eq!(dirname("//a/b"), "//a");
     }
 
     #[test]
