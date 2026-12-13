@@ -13,7 +13,10 @@ next bytes, and each has its state here:
   stack that says which.
 - A `/` divides or opens a regular expression, by what stands before it.
   `prev` is that, kept as the little a lexer needs of it, and `parens`
-  says which `)` closes the head of an `if`.
+  says which `)` closes the head of an `if`. The `}` of a function or a
+  class is a value's end where the word stood in an expression
+  (`bodies`), and a `:` is a conditional's, a property's or a label's
+  by the `?` open at its depth (`questions`) and the brace around it.
 
 As in the PHP lexer, nothing reads ahead without a bound. The one scan
 that could is the one for a regular expression's end, which runs to the
@@ -102,6 +105,11 @@ enum Lead {
     Await,
     Default,
     Extends,
+    // a body in braces follows, sooner or later
+    Function,
+    Class,
+    // a word before `function` that is no part of what stands before it
+    Async,
     // a block or a statement follows
     Do,
     Else,
@@ -118,14 +126,14 @@ enum Lead {
 /// aside: as much of it as says what a `/`, a `(` or a `{` is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Prev {
-    /// Nothing yet, or where a statement starts: after `;`, `=>`, a
-    /// block's `{` or `}`.
+    /// Nothing yet, or where a statement starts: after `;`, a block's
+    /// `{` or `}`, the `:` of a label or a `case`.
     Statement,
     /// An operator or an opening bracket: a value is expected.
     Operator,
-    /// `:`, which a value follows in an object or a conditional, and a
-    /// statement after a label or a `case`.
-    Colon,
+    /// `=>`: a value is expected, or the block that is the function's
+    /// body.
+    Arrow,
     /// `.` or `?.`: a member's name follows, whatever it spells.
     Member,
     /// A value: a name, a literal, `]`, the `)` of a group or a call, the
@@ -149,8 +157,23 @@ enum Brace {
     Block,
     /// An object literal or a pattern: its `}` ends a value.
     Object,
+    /// The body of a function or a class that stands where a value does
+    /// (`x = function() {}`): statements, and its `}` ends a value.
+    Value,
     /// The `${` of a template literal: its `}` goes back to the string.
     Template,
+}
+
+/// A `function` or `class` whose body has not opened yet.
+#[derive(Debug, Clone, Copy)]
+struct Body {
+    /// How many `(` and `{` were open at the word: the body's `{` is the
+    /// first one behind it at that depth.
+    parens: usize,
+    braces: usize,
+    /// The word stood where a value is expected: an expression, whose
+    /// `}` a `/` divides.
+    value: bool,
 }
 
 /// How a piece of a template literal ended.
@@ -190,10 +213,21 @@ struct Lexer<'a> {
     out: Lexed,
     goal: Goal,
     prev: Prev,
+    /// The word of [`Lead`] the token before this one was, if it was
+    /// one: taken at each token, and set again by a name.
+    word: Option<Lead>,
+    /// What stood before an `async`, for the `function` behind it.
+    before_async: Prev,
     /// Each open `(`: whether it is the head of an `if`, `while`, `for`
     /// or `with`.
     parens: Vec<bool>,
     braces: Vec<Brace>,
+    /// How many `[` are open.
+    squares: usize,
+    /// Each `function` and `class` still waiting for its body.
+    bodies: Vec<Body>,
+    /// The depth in brackets of each `?` still waiting for its `:`.
+    questions: Vec<usize>,
     /// Only white space and comments stand before this point on its
     /// line: where `-->` is a comment.
     fresh_line: bool,
@@ -235,8 +269,13 @@ pub fn lex_as(text: impl AsRef<[u8]>, goal: Goal) -> Lexed {
         out: Lexed { tagless: true, ..Lexed::default() },
         goal,
         prev: Prev::Statement,
+        word: None,
+        before_async: Prev::Statement,
         parens: Vec::new(),
         braces: Vec::new(),
+        squares: 0,
+        bodies: Vec::new(),
+        questions: Vec::new(),
         fresh_line: true,
         regex_line: RegexLine::default(),
     };
@@ -287,18 +326,37 @@ impl Lexer<'_> {
             return end;
         }
         self.fresh_line = false;
+        let last = self.word.take();
+        let names = ident_start_len(b, i) > 0;
+        /* a `function` or `class` that nothing of one follows was a name
+           (`{function: 1}`): no body is waited for */
+        let follows = match last {
+            Some(Lead::Function) => names || matches!(c, b'(' | b'*'),
+            Some(Lead::Class) => names || c == b'{',
+            _ => true,
+        };
+        if !follows {
+            self.bodies.pop();
+        }
         match c {
             b'\'' | b'"' => self.string(i),
             b'`' => self.template(i),
             b'}' if self.braces.last() == Some(&Brace::Template) => {
                 self.braces.pop();
+                self.closed();
                 self.template(i)
             }
-            b'/' if self.prev != Prev::Value => match self.regex_end(i) {
-                Some(end) => self.value(Kind::Regex, i, end),
-                None => self.punct(i),
-            },
-            _ if ident_start_len(b, i) > 0 => self.name(i),
+            b'/' if self.prev != Prev::Value => {
+                /* `yield` and `await` are names outside a generator and
+                   an async function, and a `/` behind a name divides:
+                   which they are here is the parser's to know */
+                self.out.split |= matches!(last, Some(Lead::Yield | Lead::Await));
+                match self.regex_end(i) {
+                    Some(end) => self.value(Kind::Regex, i, end),
+                    None => self.punct(i),
+                }
+            }
+            _ if names => self.name(i, last),
             _ if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) => {
                 self.value(Kind::Number, i, number_end(b, i).max(i + 1))
             }
@@ -386,7 +444,7 @@ impl Lexer<'_> {
 
     /// The name at `i`: a keyword, an identifier, or a private one
     /// (`#x`), with the `\u` escapes a name may be written with.
-    fn name(&mut self, i: usize) -> usize {
+    fn name(&mut self, i: usize, last: Option<Lead>) -> usize {
         let b = self.b;
         let mut end = i + ident_start_len(b, i);
         loop {
@@ -401,15 +459,50 @@ impl Lexer<'_> {
             Prev::Member => None,
             _ => str::from_utf8(&b[i..end]).ok().and_then(|word| Lead::from_str(word).ok()),
         };
+        /* `of` is a word in the head of a `for`, behind what it binds
+           (a name, or the `}` or `]` of a pattern); a name anywhere else */
+        let binds = self.parens.last() == Some(&true) && matches!(self.prev, Prev::Value | Prev::Statement);
+        let lead = lead.filter(|l| *l != Lead::Of || binds);
+        self.word = lead;
         self.prev = match lead {
             None => Prev::Value,
             // `for await (...)`: the head is still the `for`'s
             Some(Lead::Await) if self.prev == Prev::Control => Prev::Control,
             Some(Lead::Do | Lead::Else | Lead::Try | Lead::Finally) => Prev::Block,
             Some(Lead::If | Lead::While | Lead::For | Lead::With) => Prev::Control,
+            Some(Lead::Function | Lead::Class) => {
+                /* an expression where a value is expected, a declaration
+                   anywhere else and behind `export default` */
+                let before = if last == Some(Lead::Async) { self.before_async } else { self.prev };
+                let value = matches!(before, Prev::Operator | Prev::Expression | Prev::Arrow)
+                    && last != Some(Lead::Default);
+                self.bodies.push(Body { parens: self.parens.len(), braces: self.braces.len(), value });
+                Prev::Value
+            }
+            Some(Lead::Async) => {
+                self.before_async = self.prev;
+                Prev::Value
+            }
             Some(_) => Prev::Expression,
         };
         end
+    }
+
+    /// How many brackets of any kind are open.
+    fn depth(&self) -> usize {
+        self.parens.len() + self.braces.len() + self.squares
+    }
+
+    /// A bracket has closed: what was waited for inside it never comes.
+    fn closed(&mut self) {
+        let depth = self.depth();
+        while self.questions.last().is_some_and(|q| *q > depth) {
+            self.questions.pop();
+        }
+        let (parens, braces) = (self.parens.len(), self.braces.len());
+        while self.bodies.last().is_some_and(|w| w.parens > parens || w.braces > braces) {
+            self.bodies.pop();
+        }
     }
 
     /// The operator or bracket at `i`, and what it leaves behind it.
@@ -423,26 +516,63 @@ impl Lexer<'_> {
                 self.parens.push(self.prev == Prev::Control);
                 Prev::Operator
             }
-            b")" => match self.parens.pop() {
-                Some(true) => Prev::Head,
-                _ => Prev::Value,
-            },
-            b"]" => Prev::Value,
+            b")" => {
+                let head = self.parens.pop();
+                self.closed();
+                if head == Some(true) { Prev::Head } else { Prev::Value }
+            }
+            b"[" => {
+                self.squares += 1;
+                Prev::Operator
+            }
+            b"]" => {
+                self.squares = self.squares.saturating_sub(1);
+                self.closed();
+                Prev::Value
+            }
             b"{" => {
                 /* an object where a value is expected, a block anywhere
-                   else. After a `:` it is either (`a ? b : {}`, `label: {}`),
-                   and it is taken for the one a regular expression may
-                   follow. */
+                   else; the body of the `function` or `class` that waits
+                   for one at this depth, which is no object even where
+                   the word was a value */
                 let object = matches!(self.prev, Prev::Operator | Prev::Expression);
-                self.braces.push(if object { Brace::Object } else { Brace::Block });
+                let (parens, braces) = (self.parens.len(), self.braces.len());
+                let body = self.bodies.pop_if(|w| !object && w.parens == parens && w.braces == braces);
+                self.braces.push(match body {
+                    Some(Body { value: true, .. }) => Brace::Value,
+                    Some(_) => Brace::Block,
+                    None if object => Brace::Object,
+                    None => Brace::Block,
+                });
                 if object { Prev::Operator } else { Prev::Statement }
             }
-            b"}" => match self.braces.pop() {
-                Some(Brace::Object) => Prev::Value,
-                _ => Prev::Statement,
-            },
-            b";" | b"=>" => Prev::Statement,
-            b":" => Prev::Colon,
+            b"}" => {
+                let brace = self.braces.pop();
+                self.closed();
+                match brace {
+                    Some(Brace::Object | Brace::Value) => Prev::Value,
+                    _ => Prev::Statement,
+                }
+            }
+            b";" => {
+                // no statement ends between a `function` and its body
+                let (parens, braces) = (self.parens.len(), self.braces.len());
+                while self.bodies.pop_if(|w| w.parens == parens && w.braces == braces).is_some() {}
+                Prev::Statement
+            }
+            b"=>" => Prev::Arrow,
+            b"?" => {
+                self.questions.push(self.depth());
+                Prev::Operator
+            }
+            /* a conditional's where a `?` waits at this depth, and a
+               property's in an object: a value follows. Any other is a
+               label's or a `case`'s, and a statement follows. */
+            b":" => {
+                let depth = self.depth();
+                let conditional = self.questions.pop_if(|q| *q == depth).is_some();
+                if conditional || self.braces.last() == Some(&Brace::Object) { Prev::Operator } else { Prev::Statement }
+            }
             b"." | b"?." => Prev::Member,
             // before a value or after one: what stood before them still does
             b"++" | b"--" => self.prev,
@@ -952,6 +1082,30 @@ mod tests {
             ("switch (a) { case 1: {} /re/.test(x) }", vec!["/re/"]),
             ("x = {a: /re/, b: c / 2 / 1}", vec!["/re/"]),
             ("x = a ? b : /re/", vec!["/re/"]),
+            // the `}` of a function or a class that is a value, and of an object behind a `:`
+            ("x = function(){} / 2 / 1", vec![]),
+            ("x = function*(){} / 2 / 1", vec![]),
+            ("x = async function f(a = {}){} / 2 / 1", vec![]),
+            ("x = class {} / 2 / 1", vec![]),
+            ("x = class A extends B { m() {} } / 2 / 1", vec![]),
+            ("!function(){} / 2 / 1", vec![]),
+            ("f(class{} / 2 / 1)", vec![]),
+            ("a => function(){} / 2 / 1", vec![]),
+            ("`${ function(){} / 2 / 1 }`", vec![]),
+            ("x = y ? {} : {} / 2 / 1", vec![]),
+            ("x = {a: {} / 2 / 1}", vec![]),
+            ("x = {function: 1, a: {} / 2 / 1}", vec![]),
+            ("x = y ? function(){} / 2 / 1 : 0", vec![]),
+            // a declaration's is a statement's end
+            ("async function f(){} /re/.test(b)", vec!["/re/"]),
+            ("class A { m() {} } /re/.test(b)", vec!["/re/"]),
+            ("export default function(){} /re/.test(b)", vec!["/re/"]),
+            ("x = function(){ a; {} /re/.test(b) }", vec!["/re/"]),
+            ("a ? b : c; out: {} /re/.test(x)", vec!["/re/"]),
+            // `of` is a word in the head of a `for` and a name elsewhere
+            ("var of = 4; x = of / 2 / 1", vec![]),
+            ("for (const x of /re/.exec(y)) f()", vec!["/re/"]),
+            ("for (const {a} of /re/.exec(y)) f()", vec!["/re/"]),
         ] {
             assert_eq!(of_kind(src, K::Regex), want, "{src}");
             check_partition(src, Goal::Script);
@@ -996,6 +1150,33 @@ mod tests {
             assert!(of_kind(src, K::Regex).is_empty(), "{src:?}");
             check_partition(src, Goal::Script);
         }
+    }
+
+    /**
+    A division taken for a regular expression is no harmless mistake: it
+    runs to the next `/` and takes a quote with it, and the strings
+    behind it are read inside out.
+    */
+    #[test]
+    fn a_division_behind_a_value_hides_nothing() {
+        use Kind as K;
+        for head in ["x = function(){}", "x = class {}", "x = 1 ? 2 : {}", "x = {a: {}}.a", "var of = 4; x = of"] {
+            let src = format!("{head} / 2 + '/' + '/*'; evil(); '*/'; // '");
+            let v = check_partition(&src, Goal::Script);
+            assert!(!v.split && !v.unterminated, "{src}");
+            assert!(of_kind(&src, K::Regex).is_empty() && of_kind(&src, K::BlockComment).is_empty(), "{src}");
+            assert_eq!(of_kind(&src, K::SingleQuoted), ["'/'", "'/*'", "'*/'"], "{src}");
+            assert!(v.code_view(&src).text.contains("evil()"), "{src}");
+        }
+        /* `yield` and `await` are names or words by the function they
+           stand in: the word's reading is made, and `split` says that a
+           parser may know better */
+        for src in ["x = yield / 2 / 1", "x = await / 2 / 1", "yield
+/re/.test(x)"] {
+            assert!(check_partition(src, Goal::Script).split, "{src}");
+            assert_eq!(of_kind(src, K::Regex).len(), 1, "{src}");
+        }
+        assert!(!lex("x = yield + 1; await (y) / 2 / 1").split);
     }
 
     /**

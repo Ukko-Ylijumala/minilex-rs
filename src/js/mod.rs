@@ -37,17 +37,23 @@ to cut out first.
 Whether a `/` divides is a question for a parser. This lexer answers it
 from the token before: after a name, a number, a string, `]` or the `)`
 of a call it divides; after an operator, an opening bracket or a word
-like `return` it opens a regular expression. Two cases need more, and
-get it: a `)` that closes the head of an `if`, `while`, `for` or `with`
-is followed by a statement, and a `}` by one too when its `{` opened a
-block and not an object.
+like `return` it opens a regular expression. Where that needs more, the
+lexer keeps it: a `)` that closes the head of an `if`, `while`, `for` or
+`with` is followed by a statement; a `}` ends a value when its `{`
+opened an object, or the body of a function or a class that stands in
+an expression, and a statement when it opened a block or a
+declaration; a `:` is a conditional's or a property's, with a value
+behind it, or a label's; `of` is a word in the head of a `for` and a
+name anywhere else.
 
-What is left is a guess in rare places (a `{` after a label's `:`), and
-the guess is made the safe way round. A division read as a regular
-expression is one token of the wrong kind that ends on its line, kept in
-the [`CodeView`](crate::CodeView) byte for byte. The other mistake would
-let a quote or a comment's opener inside the expression start a string
-or a comment that hides what follows.
+Neither mistake is a safe one. A regular expression read as a division
+lets a quote or a comment's opener inside it start a string or a
+comment over the code that follows, and a division read as a regular
+expression runs to the next `/` on its line and does the same from
+there. So where the lexer cannot tell, it says so:
+[`Lexed::split`](crate::Lexed::split) is set at a `/` behind `yield` or
+`await`, which are words in a generator or an async function and names
+outside one. The word's reading is the one made.
 
 JSX and TypeScript's type syntax are not known here: such a file is
 lexed as the JavaScript it nearly is.

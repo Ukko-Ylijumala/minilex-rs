@@ -173,8 +173,8 @@ assert_eq!(names, ["evil", "__END__"]);
   a syntax error.
 - Not certain where the language is not. Whether a `/` in JavaScript
   divides is a parser's question; the lexer's answer agrees with a
-  parser's on every file it was compared on, and where it has to guess
-  it guesses the way that hides nothing (see the `js` module's docs).
+  parser's on every file it was compared on, and where it cannot tell
+  it sets `Lexed::split` (see the `js` module's docs).
   JSX and TypeScript's types are read as the JavaScript they nearly are.
 - Not a decoder. Python reads a file through the codec it declares and
   normalises its names; a lexer reads the bytes. `py::coding` says when
