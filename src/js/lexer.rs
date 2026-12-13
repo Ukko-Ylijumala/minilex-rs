@@ -40,6 +40,9 @@ use crate::token::{Kind, Lexed};
 
 /// `#!` on the first line: the interpreter's, a comment to the language.
 static HASHBANG: &[u8] = b"#!";
+/// The byte order marks of UTF-16, little and big end first: a browser
+/// decodes what follows one as UTF-16 whatever else is declared.
+static BOM_UTF16: [&[u8]; 2] = [b"\xff\xfe", b"\xfe\xff"];
 /// What HTML hides a script from an old browser with: a comment to the
 /// end of the line, in a script.
 static HTML_OPEN: &[u8] = b"<!--";
@@ -300,7 +303,11 @@ pub fn lex_as(text: impl AsRef<[u8]>, goal: Goal) -> Lexed {
     }
     let mut lexer = Lexer {
         b,
-        out: Lexed { tagless: true, ..Lexed::default() },
+        /* A classic script that starts with a UTF-16 byte order mark is
+           UTF-16 to a browser. Its bytes are lexed all the same, and one
+           can be written whose first character opens a template here
+           (the low byte of U+4E60 is a backtick) over text that runs. */
+        out: Lexed { tagless: true, transcoded: BOM_UTF16.iter().any(|bom| b.starts_with(bom)), ..Lexed::default() },
         goal,
         prev: Prev::Statement,
         word: None,
@@ -1106,6 +1113,23 @@ mod tests {
         let v = check_partition(src, Goal::Script);
         assert!(!v.split && v.comment_spans().is_empty(), "{:?}", code(src));
         assert_eq!(of_kind(src, K::Punct).iter().filter(|p| **p == "--").count(), 2);
+    }
+
+    /// A script in UTF-16 is lexed as the bytes it is, and says so.
+    #[test]
+    fn utf16_is_not_the_text_a_browser_reads() {
+        let utf16 = |text: &str, little: bool| -> Vec<u8> {
+            let unit = |u: u16| if little { u.to_le_bytes() } else { u.to_be_bytes() };
+            text.encode_utf16().flat_map(unit).collect()
+        };
+        // one name and one template to the lexer, a script that runs to the browser
+        let src = utf16("\u{feff}\u{4e60}=1;evil();typeof \u{6041}", true);
+        let v = lex(&src);
+        assert_eq!((v.unknown, v.unterminated, v.transcoded), (0, false, true));
+        assert_eq!(v.tokens.last().map(|t| (t.kind, t.len())), Some((Kind::Template, src.len() - 2)));
+        assert!(v.literal_spans().is_empty(), "no literal is vouched for");
+        assert!(lex(utf16("\u{feff}x = 1", false)).transcoded);
+        assert!(!lex("\u{feff}x = 1").transcoded && !lex("x = 1").transcoded && !lex(b"\xff").transcoded);
     }
 
     #[test]

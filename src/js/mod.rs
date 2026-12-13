@@ -60,6 +60,13 @@ there. So where the lexer cannot tell, it says so:
 `await`, which are words in a generator or an async function and names
 outside one. The word's reading is the one made.
 
+The lexer reads bytes and takes them for UTF-8, as an engine does with
+a module and with a script that says nothing else. A classic script is
+decoded by its byte order mark first: one that starts with the mark of
+UTF-16 is lexed as the bytes it is, and
+[`Lexed::transcoded`](crate::Lexed::transcoded) says that the browser
+reads another text: decode it, and lex that.
+
 JSX and TypeScript's type syntax are not known here: such a file is
 lexed as the JavaScript it nearly is.
 */
