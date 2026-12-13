@@ -44,7 +44,12 @@ opened an object, or the body of a function or a class that stands in
 an expression, and a statement when it opened a block or a
 declaration; a `:` is a conditional's or a property's, with a value
 behind it, or a label's; `of` is a word in the head of a `for` and a
-name anywhere else.
+name anywhere else. Behind a line break a statement that cannot go on
+has ended, as the engine ends it: after `break`, `continue` and their
+label, `debugger`, a `return` or `yield`, a name that `var`, `let` or
+`const` binds without a value, and the string that names the module of
+an `import` or `export`; and a `++` or `--` there stands before its
+value.
 
 Neither mistake is a safe one. A regular expression read as a division
 lets a quote or a comment's opener inside it start a string or a

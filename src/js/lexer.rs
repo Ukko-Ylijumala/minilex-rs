@@ -17,6 +17,9 @@ next bytes, and each has its state here:
   class is a value's end where the word stood in an expression
   (`bodies`), and a `:` is a conditional's, a property's or a label's
   by the `?` open at its depth (`questions`) and the brace around it.
+  What cannot go on behind a line break (`break`, a name `var` binds,
+  the string an `import` ends with) leaves a statement's start and no
+  value behind it.
 
 As in the PHP lexer, nothing reads ahead without a bound. The one scan
 that could is the one for a regular expression's end, which runs to the
@@ -110,6 +113,18 @@ enum Lead {
     Class,
     // a word before `function` that is no part of what stands before it
     Async,
+    // names follow, each bound with or without a value
+    Var,
+    Let,
+    Const,
+    // the statement ends with the word, or with the label behind it
+    Break,
+    Continue,
+    Debugger,
+    // the string that names their module ends the statement, behind `from` or the word itself
+    Import,
+    Export,
+    From,
     // a block or a statement follows
     Do,
     Else,
@@ -176,6 +191,16 @@ struct Body {
     value: bool,
 }
 
+/// A `var`, `let` or `const` whose statement may still be going on.
+#[derive(Debug, Clone, Copy)]
+struct Declaration {
+    /// How many brackets were open at the word.
+    depth: usize,
+    /// Behind a `=`: an expression is being read, and a name is no
+    /// binding until the next `,` at this depth.
+    value: bool,
+}
+
 /// How a piece of a template literal ended.
 enum Piece {
     /// At its closing backtick.
@@ -216,8 +241,17 @@ struct Lexer<'a> {
     /// The word of [`Lead`] the token before this one was, if it was
     /// one: taken at each token, and set again by a name.
     word: Option<Lead>,
+    /// The word the token before the one at hand was.
+    last: Option<Lead>,
+    /// A line break stands between that token and the one at hand.
+    broke: bool,
     /// What stood before an `async`, for the `function` behind it.
     before_async: Prev,
+    /// The declarations that may be going on, the innermost last.
+    declarations: Vec<Declaration>,
+    /// Behind `import` or `export`, with nothing but names, `*`, `,`
+    /// and braces since: where `from` is the word.
+    importing: bool,
     /// Each open `(`: whether it is the head of an `if`, `while`, `for`
     /// or `with`.
     parens: Vec<bool>,
@@ -270,7 +304,11 @@ pub fn lex_as(text: impl AsRef<[u8]>, goal: Goal) -> Lexed {
         goal,
         prev: Prev::Statement,
         word: None,
+        last: None,
+        broke: false,
         before_async: Prev::Statement,
+        declarations: Vec::new(),
+        importing: false,
         parens: Vec::new(),
         braces: Vec::new(),
         squares: 0,
@@ -325,9 +363,14 @@ impl Lexer<'_> {
             self.out.push(Kind::LineComment, i, end);
             return end;
         }
+        self.broke = self.fresh_line;
         self.fresh_line = false;
         let last = self.word.take();
+        self.last = last;
         let names = ident_start_len(b, i) > 0;
+        if self.broke {
+            self.line_broke(c, names);
+        }
         /* a `function` or `class` that nothing of one follows was a name
            (`{function: 1}`): no body is waited for */
         let follows = match last {
@@ -356,7 +399,7 @@ impl Lexer<'_> {
                     None => self.punct(i),
                 }
             }
-            _ if names => self.name(i, last),
+            _ if names => self.name(i),
             _ if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) => {
                 self.value(Kind::Number, i, number_end(b, i).max(i + 1))
             }
@@ -371,6 +414,41 @@ impl Lexer<'_> {
                 i + 1
             }
         }
+    }
+
+    /**
+    A line break stands before the token at hand, which starts with `c`
+    and is a name or is not: where the statement before it cannot go on
+    past the break, it has ended, as if by a `;`.
+    */
+    fn line_broke(&mut self, c: u8, names: bool) {
+        // nothing of a `return` or a `yield` follows a line break
+        if matches!(self.last, Some(Lead::Return | Lead::Yield)) {
+            self.prev = Prev::Statement;
+        }
+        /* a declaration goes on behind a name it binds with `,` or `=`
+           alone, and behind a value with nothing that starts another */
+        let starts = names || c.is_ascii_digit() || matches!(c, b'\'' | b'"' | b'`');
+        let ended = match self.declaration() {
+            Some(Declaration { value: false, .. }) => self.prev != Prev::Operator && !matches!(c, b',' | b'='),
+            Some(Declaration { value: true, .. }) => self.prev == Prev::Value && starts,
+            None => false,
+        };
+        if ended {
+            self.declarations.pop();
+        }
+    }
+
+    /// The declaration that is going on at this depth in brackets.
+    fn declaration(&self) -> Option<Declaration> {
+        let depth = self.depth();
+        self.declarations.last().copied().filter(|d| d.depth == depth)
+    }
+
+    /// The statement at this depth has ended, and its declaration with it.
+    fn undeclare(&mut self) {
+        let depth = self.depth();
+        self.declarations.pop_if(|d| d.depth == depth);
     }
 
     /// The token `i..end`, which is a value to what follows it.
@@ -419,7 +497,12 @@ impl Lexer<'_> {
         };
         self.out.unterminated |= !closed;
         let kind = if quote == b'\'' { Kind::SingleQuoted } else { Kind::DoubleQuoted };
-        self.value(kind, i, end.min(b.len()))
+        let end = self.value(kind, i, end.min(b.len()));
+        // what an `import` or an `export` names its module with: no value, and the statement's end
+        if matches!(self.last, Some(Lead::From | Lead::Import)) {
+            self.prev = Prev::Statement;
+        }
+        end
     }
 
     /// A piece of a template literal from `i`, which is its opening
@@ -444,7 +527,7 @@ impl Lexer<'_> {
 
     /// The name at `i`: a keyword, an identifier, or a private one
     /// (`#x`), with the `\u` escapes a name may be written with.
-    fn name(&mut self, i: usize, last: Option<Lead>) -> usize {
+    fn name(&mut self, i: usize) -> usize {
         let b = self.b;
         let mut end = i + ident_start_len(b, i);
         loop {
@@ -462,9 +545,36 @@ impl Lexer<'_> {
         /* `of` is a word in the head of a `for`, behind what it binds
            (a name, or the `}` or `]` of a pattern); a name anywhere else */
         let binds = self.parens.last() == Some(&true) && matches!(self.prev, Prev::Value | Prev::Statement);
-        let lead = lead.filter(|l| *l != Lead::Of || binds);
+        // and `from` one in an `import` or `export`
+        let lead = lead.filter(|l| (*l != Lead::Of || binds) && (*l != Lead::From || self.importing));
         self.word = lead;
+        let last = self.last;
+        /* a name that `var`, `let` or `const` binds is no value until it
+           is given one: nothing divides behind it */
+        let named = matches!(lead, None | Some(Lead::From | Lead::Async | Lead::Yield | Lead::Await | Lead::Let));
+        if self.prev != Prev::Member && named && self.declaration().is_some_and(|d| !d.value) {
+            self.prev = Prev::Statement;
+            return end;
+        }
+        // a word that is part of an expression ends no statement, and any other does
+        let within = matches!(
+            lead,
+            None | Some(
+                Lead::Typeof | Lead::Instanceof | Lead::New | Lead::Delete | Lead::Void | Lead::Yield
+                    | Lead::Await | Lead::Extends | Lead::Function | Lead::Class | Lead::Async | Lead::From
+            )
+        );
+        if !within {
+            self.undeclare();
+        }
+        self.importing = match lead {
+            Some(Lead::Import | Lead::Export) => true,
+            None => self.importing,
+            Some(_) => false,
+        };
         self.prev = match lead {
+            // the label of a `break` or a `continue`, which ends the statement
+            None if !self.broke && matches!(last, Some(Lead::Break | Lead::Continue)) => Prev::Statement,
             None => Prev::Value,
             // `for await (...)`: the head is still the `for`'s
             Some(Lead::Await) if self.prev == Prev::Control => Prev::Control,
@@ -480,9 +590,15 @@ impl Lexer<'_> {
                 Prev::Value
             }
             Some(Lead::Async) => {
-                self.before_async = self.prev;
+                self.before_async = if last == Some(Lead::Default) { Prev::Statement } else { self.prev };
                 Prev::Value
             }
+            Some(Lead::Var | Lead::Let | Lead::Const) => {
+                self.declarations.push(Declaration { depth: self.depth(), value: false });
+                Prev::Value
+            }
+            Some(Lead::Break | Lead::Continue | Lead::Debugger) => Prev::Statement,
+            Some(Lead::Import | Lead::Export | Lead::From) => Prev::Value,
             Some(_) => Prev::Expression,
         };
         end
@@ -503,6 +619,9 @@ impl Lexer<'_> {
         while self.bodies.last().is_some_and(|w| w.parens > parens || w.braces > braces) {
             self.bodies.pop();
         }
+        while self.declarations.last().is_some_and(|d| d.depth > depth) {
+            self.declarations.pop();
+        }
     }
 
     /// The operator or bracket at `i`, and what it leaves behind it.
@@ -511,6 +630,7 @@ impl Lexer<'_> {
         let len = operator_len(&b[i..]).max(1);
         let op = &b[i..i + len];
         self.out.push(Kind::Punct, i, i + len);
+        self.importing &= matches!(op, b"*" | b"," | b"{" | b"}");
         self.prev = match op {
             b"(" => {
                 self.parens.push(self.prev == Prev::Control);
@@ -538,12 +658,17 @@ impl Lexer<'_> {
                 let object = matches!(self.prev, Prev::Operator | Prev::Expression);
                 let (parens, braces) = (self.parens.len(), self.braces.len());
                 let body = self.bodies.pop_if(|w| !object && w.parens == parens && w.braces == braces);
-                self.braces.push(match body {
+                let brace = match body {
                     Some(Body { value: true, .. }) => Brace::Value,
                     Some(_) => Brace::Block,
                     None if object => Brace::Object,
-                    None => Brace::Block,
-                });
+                    None => {
+                        // a block is a statement of its own
+                        self.undeclare();
+                        Brace::Block
+                    }
+                };
+                self.braces.push(brace);
                 if object { Prev::Operator } else { Prev::Statement }
             }
             b"}" => {
@@ -558,7 +683,15 @@ impl Lexer<'_> {
                 // no statement ends between a `function` and its body
                 let (parens, braces) = (self.parens.len(), self.braces.len());
                 while self.bodies.pop_if(|w| w.parens == parens && w.braces == braces).is_some() {}
+                self.undeclare();
                 Prev::Statement
+            }
+            b"=" | b"," => {
+                let depth = self.depth();
+                if let Some(d) = self.declarations.last_mut().filter(|d| d.depth == depth) {
+                    d.value = op == b"=";
+                }
+                Prev::Operator
             }
             b"=>" => Prev::Arrow,
             b"?" => {
@@ -574,7 +707,13 @@ impl Lexer<'_> {
                 if conditional || self.braces.last() == Some(&Brace::Object) { Prev::Operator } else { Prev::Statement }
             }
             b"." | b"?." => Prev::Member,
-            // before a value or after one: what stood before them still does
+            /* behind a line break they stand before a value, and the
+               statement before them has ended; anywhere else what stood
+               before them still does */
+            b"++" | b"--" if self.broke && self.prev == Prev::Value => {
+                self.undeclare();
+                Prev::Operator
+            }
             b"++" | b"--" => self.prev,
             _ => Prev::Operator,
         };
@@ -1177,6 +1316,61 @@ mod tests {
             assert_eq!(of_kind(src, K::Regex).len(), 1, "{src}");
         }
         assert!(!lex("x = yield + 1; await (y) / 2 / 1").split);
+    }
+
+    /**
+    Behind a line break a `/` opens a regular expression where the
+    statement before it cannot go on: the engine ends it there, and a
+    quote or a comment's opener in the expression opens nothing.
+    */
+    #[test]
+    fn a_statement_that_cannot_go_on_ends_with_its_line() {
+        use Kind as K;
+        for (head, block) in [
+            ("var a", ""),
+            ("let a, b", ""),
+            ("var a = 1, b", ""),
+            ("for (;;) { if (0) break", ""),
+            ("out: for (;;) { continue out", ""),
+            ("debugger", ""),
+            // a `{` behind these is a block's, and its `}` a statement's end
+            ("function f(){ return", "{} "),
+            ("function* g(){ yield", "{} "),
+            ("var of = 1; of", "{} "),
+        ] {
+            let src = format!("{head}\n{block}/'/.test(''); evil(); /[/*]/.test(''); evil(); /[*/]/");
+            let v = check_partition(&src, Goal::Script);
+            assert_eq!(of_kind(&src, K::Regex), ["/'/", "/[/*]/", "/[*/]/"], "{src}");
+            assert!(of_kind(&src, K::BlockComment).is_empty() && !v.unterminated, "{src}");
+            assert_eq!(v.code_view(&src).text.matches("evil()").count(), 2, "{src}");
+        }
+        for src in [
+            "import fs from 'fs'\n/re/.test(a)",
+            "import 'fs'\n/re/.test(a)",
+            "export * from 'fs'\n/re/.test(a)",
+            "export { a } from 'fs'\n/re/.test(a)",
+            "var a = 1\n++/re/.lastIndex",
+            "var a = function(){ var b\n/re/.test(b) }, c\n/re/.test(c)",
+            "var a,\nb\n/re/.test(a)",
+            "export default async function(){} /re/.test(a)",
+        ] {
+            assert!(!of_kind(src, K::Regex).is_empty(), "{src}");
+        }
+        // what can go on does, and a `/` divides
+        for src in [
+            "var a = 1\n/ 2 / 1",
+            "var a\nb\n/ 2 / 1",
+            "var a = 1\n0, b\n/ 2 / 1",
+            "var a = 1; b\n/ 2 / 1",
+            "var a\n= 1\n/ 2 / 1",
+            "let x = y\n++z\n/ 2 / 1",
+            "for (;;) { break\nout\n/ 2 / 1 }",
+            "x = let / 2 / 1",
+            "x = function(){}\n/ 2 / 1",
+            "const from = 'a', y = from\n'x' / 2 / 1",
+        ] {
+            assert!(of_kind(src, K::Regex).is_empty(), "{src}");
+        }
     }
 
     /**
