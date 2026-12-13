@@ -69,8 +69,10 @@ The frame is one for every language, and each language is a feature:
   3.14's t-strings) lexed through their replacement fields as 3.12 reads
   them, nested quotes, format specifications and nested f-strings
   included, so the code there is code; numbers by their grammar
-  (`1if x else 2`). `py::coding` is the encoding a file declares, for
-  the files whose bytes are not their text.
+  (`1if x else 2`). `py::coding` is the encoding a file declares and
+  `py::keeps_ascii` whether its bytes can be read through it; a file
+  whose bytes are not its text (such a codec, a NUL) sets
+  `Lexed::transcoded`.
 - **Perl** (feature `perl`): `perl::lex`, following perl's own lexer
   (`toke.c` of 5.38) through what it expects next, which is what tells
   a pattern from a division, a block from a hash and a handle read from
@@ -177,8 +179,9 @@ assert_eq!(names, ["evil", "__END__"]);
   it sets `Lexed::split` (see the `js` module's docs).
   JSX and TypeScript's types are read as the JavaScript they nearly are.
 - Not a decoder. Python reads a file through the codec it declares and
-  normalises its names; a lexer reads the bytes. `py::coding` says when
-  that matters.
+  normalises its names; a lexer reads the bytes. `py::coding` names the
+  codec, `py::keeps_ascii` says whether it leaves the bytes readable,
+  and `Lexed::transcoded` is set where it does not.
 - Not perl. Perl is lexed by what its names are, and perl knows the
   subs a module exports where a lexer knows only the ones the file
   declares. A name from elsewhere is read as perl reads a name it has
@@ -200,7 +203,7 @@ features = ["php", "js", "css", "py", "perl"]
 | `php` | `php::lex`, `lex_as`, `Tags`, `has_script_tag`, `braced_code_end`; `php::strings`, `words`, `serialize`, `path` | |
 | `js` | `js::lex`, `lex_as`, `Goal` | |
 | `css` | `css::lex`, `value`, `unescape` | |
-| `py` | `py::lex`, `coding` | |
+| `py` | `py::lex`, `coding`, `keeps_ascii` | |
 | `perl` | `perl::lex`; `perl::words` | |
 
 ## Version History

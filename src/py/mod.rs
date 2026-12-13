@@ -65,7 +65,13 @@ not change.
 - **The encoding.** Python decodes a file before it reads it, by the
   declaration [`coding`] finds. With a codec that keeps ASCII in place
   the tokens are where they are here; with one that does not, the bytes
-  are not the program.
+  are not the program: in Shift_JIS, GBK and Big5 a character's second
+  byte may be the backslash before a quote, and UTF-7 and the escape
+  codecs spell a line break inside a comment. [`keeps_ascii`] says
+  which a codec is, by Python's own names for it, and a file that
+  declares one that does not, or one that is not known, sets
+  [`Lexed::transcoded`](crate::Lexed::transcoded). Decoding is the
+  caller's: the lexer reads what it is given.
 - **What a name is.** Python normalises names (NFKC): a name written in
   full-width letters is the ASCII name it looks like to the
   interpreter, and a different run of bytes here. Every byte past ASCII
@@ -76,5 +82,5 @@ not change.
 mod coding;
 mod lexer;
 
-pub use coding::coding;
+pub use coding::{coding, keeps_ascii};
 pub use lexer::lex;

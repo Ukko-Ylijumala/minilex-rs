@@ -19,6 +19,7 @@ choice here is CPython's and a test says which.
 
 use memchr::{memchr, memchr2};
 
+use crate::py::coding::{coding, keeps_ascii};
 use crate::scan::{BOM, ident_end, is_ident_start, line_break, whitespace};
 use crate::token::{Kind, Lexed};
 
@@ -105,7 +106,11 @@ pub fn lex(text: impl AsRef<[u8]>) -> Lexed {
        with its line break, so that the next line goes on where the NUL
        stood; later ones refuse the file. Inside a string or a comment
        nothing else would say so. */
-    let transcoded = memchr(0, b).is_some();
+    let nul = memchr(0, b).is_some();
+    /* and Python decodes the file before it reads it: by a codec that
+       does not keep ASCII in place, a quote or a line break here may be
+       half a character there, and a comment's text a line of code */
+    let transcoded = nul || coding(b).is_some_and(|name| !keeps_ascii(name));
     let mut lexer = Lexer { b, out: Lexed { tagless: true, transcoded, ..Lexed::default() }, strings: Vec::new() };
     lexer.out.reserve(b.len() / BYTES_PER_TOKEN);
     lexer.run()
@@ -671,6 +676,35 @@ mod tests {
         let v = lex("x = \0 1");
         assert!(v.transcoded && v.unknown == 1);
         assert!(!lex("s = '\\0'\n").transcoded);
+    }
+
+    /// A file that declares a codec in which its ASCII bytes are not its
+    /// characters says so: each of these runs `evil()` under CPython.
+    #[test]
+    fn a_declared_codec_that_moves_ascii() {
+        for src in [
+            &b"# coding: shift_jis\nx = '\x95\\'; evil() #'\n"[..],
+            b"# coding: sjis\nx = '\x95\\'; evil() #'\n",
+            b"# coding: gbk\nx = '\x81\\'; evil() #'\n",
+            b"#!/usr/bin/python\n# -*- coding: big5 -*-\nx = '\xa4\\'; evil() #'\n",
+            b"# coding: unicode_escape\n# \\nevil()\n",
+            b"# coding: raw_unicode_escape\n# \\u000aevil()\n",
+            b"# coding: utf-7\n# +AAo-evil()\n",
+            b"# coding: no-such-codec\nx = 1\n",
+        ] {
+            let v = lex(src);
+            assert!(v.transcoded && v.literal_spans().is_empty(), "{:?}", src.escape_ascii().to_string());
+        }
+        for src in [
+            "# coding: utf-8\nx = 'a'\n",
+            "# -*- coding: latin-1 -*-\nx = 'a'\n",
+            "# vim: set fileencoding=utf-8-unix :\nx = 'a'\n",
+            "\n# coding: cp1252\nx = 'a'\n",
+            "x = 1\n# coding: utf-7\n",
+            "x = 1\n",
+        ] {
+            assert!(!lex(src).transcoded, "{src:?}");
+        }
     }
 
     #[test]
