@@ -521,7 +521,7 @@ impl<'a> Lexer<'a> {
         let Some(end) = self.variable_end(i + sigil - 1) else {
             return self.op(i, sigil, Expect::Ref);
         };
-        self.emit(Kind::Variable, i, end);
+        self.variable(i, sigil, end);
         self.declared();
         self.expect = Expect::Operator;
         /* A scalar right behind a list operator may be the handle it
@@ -605,13 +605,28 @@ impl<'a> Lexer<'a> {
     fn sigil(&mut self, i: usize) -> usize {
         match self.variable_end(i) {
             Some(end) => {
-                self.emit(Kind::Variable, i, end);
+                self.variable(i, 1, end);
                 self.declared();
                 self.expect = Expect::Operator;
                 end
             }
             None => self.op(i, 1, Expect::Ref),
         }
+    }
+
+    /**
+    The variable `i..end` whose sigil is `sigil` bytes: one token, or,
+    where white space and comments stand between the sigil and the name
+    (`$ # which\n name`), the sigil and the name as a token each around
+    theirs.
+    */
+    fn variable(&mut self, i: usize, sigil: usize, end: usize) -> usize {
+        if !is_space(self.at(i + sigil)) {
+            return self.emit(Kind::Variable, i, end);
+        }
+        self.emit(Kind::Variable, i, i + sigil);
+        let name = self.space(i + sigil);
+        self.emit(Kind::Variable, name, end.max(name))
     }
 
     /// A declared variable has been read.
@@ -631,10 +646,14 @@ impl<'a> Lexer<'a> {
     stand in braces (`${name}`, `${^WARNING_BITS}`). `${name[` and
     `${name{` end before the subscript, and the brace that closes them is
     remembered as part of the variable.
+
+    White space and comments may stand between the sigil and all of
+    that, and what follows them is the name whatever it spells: `$ q` is
+    the variable `$q` and `$ '` is `$'`.
     */
     fn variable_end(&mut self, at: usize) -> Option<usize> {
         let b = self.b;
-        let mut s = at + 1;
+        let mut s = self.past_space(at + 1);
         let c = self.at(s);
         if c.is_ascii_digit() {
             return Some(digits_end(b, s));
@@ -643,8 +662,7 @@ impl<'a> Lexer<'a> {
         if named > s {
             return Some(named);
         }
-        // white space may stand between a sigil and its name: read as a sigil alone
-        if s >= b.len() || is_space(c) {
+        if s >= b.len() {
             return None;
         }
         let next = self.at(s + 1);
@@ -2418,6 +2436,36 @@ mod tests {
             texts("${name}[0]; ${name}{a}; ${ $x }{a}")[..9],
             ["${name}", "[", "0", "]", ";", "${name}", "{", "a", "}"]
         );
+    }
+
+    /// White space and comments between a sigil and its name: the name
+    /// is the variable's, whatever it spells. (PERL-1)
+    #[test]
+    fn a_sigil_reaches_its_name_over_white_space() {
+        assert_eq!(
+            code("$ q = 1; print \"after\\n\"; $ q = 2;")[..6],
+            [
+                (K::Variable, "$"),
+                (K::Variable, "q"),
+                (K::Punct, "="),
+                (K::Number, "1"),
+                (K::Punct, ";"),
+                (K::Ident, "print")
+            ]
+        );
+        assert_eq!(of_kind("$ __END__ = 1; print 1;", K::Dead), [""; 0]);
+        assert_eq!(of_kind("@ s = (1); print 1; my @t = (2); @ s = (3);", K::Regex), [""; 0]);
+        // the punctuation variables too
+        assert_eq!(of_kind("my $x = $ '; print 1; my $y = $ ';", K::SingleQuoted), [""; 0]);
+        assert_eq!(of_kind("my @a = ($ \", 1); print 1; # \"", K::DoubleQuoted), [""; 0]);
+        // a comment may stand there as well
+        assert_eq!(
+            code("$ # c\n q = 1; print 1; $ q = 2;")[..4],
+            [(K::Variable, "$"), (K::LineComment, "# c"), (K::Variable, "q"), (K::Punct, "=")]
+        );
+        assert_eq!(texts("$# {$r}; ${ x }; % h = (); & f; $ $r; @ {$r}")[..3], ["$#", "{", "$r"]);
+        let v = check_partition("$ q = 1; @ s; % y; & m; $ ");
+        assert_eq!((v.unknown, v.unterminated, v.split), (0, false, false));
     }
 
     #[test]

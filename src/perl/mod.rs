@@ -56,7 +56,10 @@ comment is where perl has one and a string ends where perl ends it.
   `${name}`, `${^NAME}`, and the punctuation variables (`$_`, `$&`,
   `$'`, `$$`). A sigil that dereferences (`@$x`, `%{ ... }`,
   `$#{ ... }`) is a [`Kind::Punct`](crate::Kind::Punct) before what it
-  is applied to. Behind a value `%`, `&` and `*` are operators.
+  is applied to. Behind a value `%`, `&` and `*` are operators. Where
+  white space or comments part a sigil from its name (`$ q`, which is
+  `$q`), the sigil and the name are a
+  [`Kind::Variable`](crate::Kind::Variable) each.
 - **Names.** With their packages (`Foo::Bar`, `SUPER::new`). A name
   before `=>`, a method's name behind `->` and a word alone in a
   subscript are names whatever they spell. A file test (`-e`) is one
