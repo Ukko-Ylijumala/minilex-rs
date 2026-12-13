@@ -22,8 +22,9 @@ does, and [`CodeView::to_raw`] places a hit in the view in the file.
 
 A removed comment leaves one space only where its neighbours would
 otherwise merge into a token that was never written (`foo/**/bar`), or
-into the opening of a comment that was never written (`/` and `*`,
-which only CSS can have on the two sides of one); between punctuation
+into the opening of a comment that was never written (a `/` before it
+and a `*` behind it, as CSS can have and a JavaScript regular expression
+before a multiplication); between punctuation
 it is simply gone, so `$_POST/**/[` reads `$_POST[`.
 Text that is never run ([`Kind::Dead`]) goes the way of a comment.
 Everything else is kept byte for byte, markup and strings with their
@@ -214,10 +215,10 @@ impl Lexed {
                     let next_wordy = next.is_some_and(|n| n.kind.is_wordy());
                     /* and unless the `/` before it and a `*` behind it
                        would open a comment in the view that the text has
-                       not: where `//` is a comment that `/` is one's, so
-                       this is CSS's alone */
-                    let opens = prev_slash
-                        && next.is_some_and(|n| n.kind == Kind::Punct && text.byte(n.start as usize) == Some(b'*'));
+                       not: the `/` of a division in CSS, where `//` is no
+                       comment, and the one a regular expression ends
+                       with anywhere */
+                    let opens = prev_slash && next.is_some_and(|n| text.byte(n.start as usize) == Some(b'*'));
                     if (prev_wordy && next_wordy) || opens {
                         view.align(at, t.start as usize);
                         S::push_space(&mut view.text);
@@ -252,7 +253,7 @@ impl Lexed {
             if !t.kind.is_space() {
                 prev_wordy = t.kind.is_wordy();
             }
-            prev_slash = t.kind == Kind::Punct && t.end.checked_sub(1).and_then(|at| text.byte(at as usize)) == Some(b'/');
+            prev_slash = t.end.checked_sub(1).and_then(|at| text.byte(at as usize)) == Some(b'/');
         }
         if let Some(o) = open {
             view.code.push((o, S::len(&view.text)));
@@ -356,6 +357,16 @@ mod tests {
         assert_eq!(view.text, "a/ *b/ */+");
         assert_eq!(view.to_raw(2), text.find("/*2*/").unwrap());
         assert_eq!(view.to_raw(3), text.find("*b").unwrap());
+        // the `/` that ends a regular expression opens none either
+        let (text, tokens) = lexed(&[
+            (K::Ident, "x"),
+            (K::Punct, "="),
+            (K::Regex, "/re/"),
+            (K::BlockComment, "/**/"),
+            (K::Punct, "*"),
+            (K::Number, "2"),
+        ]);
+        assert_eq!(tokens.code_view(&text).text, "x=/re/ *2");
     }
 
     /// Bytes that are no text have a view too, and the same way back.
