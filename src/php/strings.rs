@@ -384,15 +384,18 @@ pub fn parts(inner: &[u8]) -> Option<Vec<Part>> {
     out.iter().any(|p| matches!(p, Part::Var(_))).then_some(out)
 }
 
-/// The plain variable name at `at` and where it ends; `None` when there
-/// is no name there, or when what follows it indexes or dereferences.
+/**
+The plain variable name at `at` and where it ends; `None` when there is
+no name there, when what follows it indexes or dereferences, or when the
+name is no text. A name takes every byte past ASCII, as PHP's do:
+`"$a\xc3\xa9"` names one variable, and cut at the `a` it would name
+another.
+*/
 fn plain_name(inner: &[u8], at: usize) -> Option<(String, usize)> {
-    let first = *inner.get(at)?;
-    if !(first.is_ascii_alphabetic() || first == b'_') {
+    if !is_ident_start(*inner.get(at)?) {
         return None;
     }
-    let len = inner[at..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
-    let end = at + len;
+    let end = ident_end(inner, at);
     if matches!(inner.get(end), Some(b'[' | b'-' | b'?')) {
         return None;
     }
@@ -592,8 +595,15 @@ mod tests {
         // an escape is one escape, and an escaped `$` names nothing
         assert_eq!(parts(b"\\x73$a"), Some(vec![text("s"), var("a"), text("")]));
         assert_eq!(parts(b"\\$a$b"), Some(vec![text("$a"), var("b"), text("")]));
+        // a name runs on through bytes past ASCII, as PHP's names do
+        assert_eq!(
+            parts("$a\u{e9} {$\u{e9}}".as_bytes()),
+            Some(vec![text(""), var("a\u{e9}"), text(" "), var("\u{e9}"), text("")])
+        );
         // a reference this walk cannot read refuses the whole string
-        for refused in [&b"$this->m$a"[..], b"$a[0]", b"{$o->p}", b"{$a", b"${a b}", b"$a?->b", b"$\xe9", b"cost $"] {
+        for refused in
+            [&b"$this->m$a"[..], b"$a[0]", b"{$o->p}", b"{$a", b"${a b}", b"$a?->b", b"$\xe9", b"$a\xe9", b"cost $"]
+        {
             assert_eq!(parts(refused), None, "{}", String::from_utf8_lossy(refused));
         }
         // nothing interpolated: the caller has a constant already
