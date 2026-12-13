@@ -35,10 +35,11 @@ line (`gap`), and whatever scans across a line break steps over them.
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem;
-use std::str;
+use std::str::{self, FromStr};
 
 use memchr::memmem;
 use memchr::{memchr, memchr2, memchr3};
+use strum::EnumString;
 
 use super::words::{Class, Keyword, Operand};
 use crate::scan::{BOM, find_byte, ident_end, is_ident_char, is_ident_start, line_break, newline};
@@ -85,6 +86,39 @@ const EVAL_FLAG: u8 = b'e';
 /// How deep substitutions inside each other's code are followed.
 const CODE_DEPTH: u32 = 8;
 
+/// The pragmas that turn features on and off by name.
+static FEATURE: &[u8] = b"feature";
+static EXPERIMENTAL: &[u8] = b"experimental";
+/// The module that is `use experimental 'signatures'`.
+static EXPERIMENTAL_SIGNATURES: &[u8] = b"experimental::signatures";
+/// What some modules are asked for signatures with (`use Mojo::Base -signatures`).
+static SIGNATURES_FLAG: &[u8] = b"-signatures";
+/// The bundle of every feature, and of none but the defaults.
+static BUNDLE_ALL: &[u8] = b"all";
+static QW: &[u8] = b"qw";
+/// How far behind a pragma's name its list is read: a list of names,
+/// never a page.
+const PRAGMA_MAX: usize = 512;
+
+/// What `use v5.10` and later turn on, `use v5.16` and later, `use
+/// v5.36` and later (which turns `switch` off again), and `use v5.40`.
+const BUNDLE_5_10: Features = Features::of(&[Feature::Say, Feature::State, Feature::Switch]);
+const BUNDLE_5_16: Features = BUNDLE_5_10.with(Features::of(&[Feature::Fc, Feature::Evalbytes]));
+const BUNDLE_5_36: Features = Features::of(&[
+    Feature::Say,
+    Feature::State,
+    Feature::Fc,
+    Feature::Evalbytes,
+    Feature::Isa,
+    Feature::Signatures,
+]);
+const BUNDLE_5_40: Features = BUNDLE_5_36.with(Features::of(&[Feature::Try]));
+const EVERY_FEATURE: Features = BUNDLE_5_40.with(Features::of(&[Feature::Switch, Feature::Defer, Feature::Class]));
+const SIGNATURES: Features = Features::of(&[Feature::Signatures]);
+/// Signatures are on by a module's word for it (`-signatures`), which
+/// is the word of whatever module the file names.
+const CLAIMED_SIGNATURES: Features = Features(1 << 15);
+
 /// The first bytes of the byte order marks: a text that starts with one
 /// and has no mark is not guessed to be UTF-16 from its NULs.
 const UTF16_NOT_FIRST: [u8; 3] = [0xff, 0xfe, 0xef];
@@ -123,6 +157,28 @@ enum Expect {
     /// A term, but `//` is the defined-or.
     TermOrDor,
 }
+
+/// The features of perl that change what its lexer reads, under the
+/// names `use feature` knows them by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString)]
+#[strum(serialize_all = "lowercase")]
+enum Feature {
+    Say,
+    State,
+    Switch,
+    Fc,
+    Evalbytes,
+    Isa,
+    Try,
+    Defer,
+    Class,
+    Signatures,
+}
+
+/// The features that are on where the walk stands, as far as the text
+/// itself says: none in a file that asks for none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Features(u16);
 
 /// What is known of a subroutine the file declared: what follows a call
 /// of it without parentheses.
@@ -212,6 +268,11 @@ struct Lexer<'a> {
     no_angle: (usize, usize),
     /// How many substitutions' code the walk is inside.
     depth: u32,
+    /// The features the pragmas read so far have turned on.
+    features: Features,
+    /// What was on before a pragma inside a block changed it, with how
+    /// many brackets were open there: a pragma ends with its block.
+    scopes: Vec<(usize, Features)>,
 }
 
 /* ===== the lexer ===== */
@@ -259,6 +320,8 @@ pub fn lex(text: impl AsRef<[u8]>) -> Lexed {
         no_quote: [(0, 0); 3],
         no_angle: (0, 0),
         depth: 0,
+        features: Features::default(),
+        scopes: Vec::new(),
     };
     lexer.out.reserve(b.len() / BYTES_PER_TOKEN);
     lexer.out.transcoded = is_utf16(b);
@@ -304,6 +367,7 @@ impl<'a> Lexer<'a> {
         let expect = self.expect;
         let brackets = mem::take(&mut self.brackets);
         let (my, signature) = (self.my, self.signature.take());
+        let (features, scopes) = (self.features, mem::take(&mut self.scopes));
         self.b = &whole[..to];
         self.expect = Expect::State;
         self.my = My::No;
@@ -318,6 +382,8 @@ impl<'a> Lexer<'a> {
         self.brackets = brackets;
         self.my = my;
         self.signature = signature;
+        self.features = features;
+        self.scopes = scopes;
     }
 
     /// The byte at `i`, and a NUL past the end: the terminator perl's
@@ -463,6 +529,28 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Closes the innermost bracket: what to expect behind it, where one
+    /// was open. The pragmas of a block end with it.
+    fn close(&mut self) -> Option<Expect> {
+        let restore = self.brackets.pop();
+        while let Some(&(depth, before)) = self.scopes.last()
+            && depth > self.brackets.len()
+        {
+            self.features = before;
+            self.scopes.pop();
+        }
+        restore
+    }
+
+    /// The features that are on from here to the end of the block.
+    fn set_features(&mut self, features: Features) {
+        let depth = self.brackets.len();
+        if features != self.features && depth > 0 && self.scopes.last().is_none_or(|scope| scope.0 != depth) {
+            self.scopes.push((depth, self.features));
+        }
+        self.features = features;
+    }
+
     /// Counts a bracket opened or closed in a signature's default.
     fn nest(&mut self, open: bool) {
         if let Some(signature) = &mut self.signature
@@ -499,7 +587,7 @@ impl<'a> Lexer<'a> {
             }
             b']' => {
                 self.nest(false);
-                self.brackets.pop();
+                self.close();
                 self.op(i, 1, Expect::Operator)
             }
             b'(' => self.left_paren(i),
@@ -884,7 +972,7 @@ impl<'a> Lexer<'a> {
 
     fn right_curly(&mut self, i: usize) -> usize {
         self.nest(false);
-        if let Some(restore) = self.brackets.pop() {
+        if let Some(restore) = self.close() {
             self.expect = restore;
         }
         self.emit(Kind::Punct, i, i + 1)
@@ -1496,9 +1584,9 @@ impl<'a> Lexer<'a> {
             Class::Other => match keyword {
                 K::Sub | K::Method | K::Format => return self.sub(end, keyword),
                 K::My | K::Our | K::State | K::Field => return self.declaration(end),
-                K::Use | K::No => return self.module(end, Expect::Term),
-                K::Package => return self.module(end, Expect::Block),
-                K::Class => return self.module(end, Expect::AttrBlock),
+                K::Use | K::No => return self.module(end, Expect::Term, Some(keyword == K::Use)),
+                K::Package => return self.module(end, Expect::Block, None),
+                K::Class => return self.module(end, Expect::AttrBlock, None),
                 K::Require => {
                     self.last_uni = self.step;
                     self.last_op = Operand::Any;
@@ -1581,21 +1669,30 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Behind `use`, `no`, `package` or `class`: the module's name and
-    /// the version that may follow it (`tokenize_use`).
-    fn module(&mut self, end: usize, expect: Expect) -> usize {
+    /**
+    Behind `use`, `no`, `package` or `class`: the module's name and the
+    version that may follow it (`tokenize_use`). `pragma` is whether the
+    word was `use`, for the two that load one: what it says of the
+    features is remembered.
+    */
+    fn module(&mut self, end: usize, expect: Expect, pragma: Option<bool>) -> usize {
+        let b = self.b;
         let versioned = |lexer: &Self, at: usize| {
             let s = lexer.peek(at);
             lexer.at(s).is_ascii_digit() || (lexer.at(s) == b'v' && lexer.at(s + 1).is_ascii_digit())
         };
         let mut end = end;
-        // `use 5.036;` reads the number itself
-        if !versioned(self, end)
-            && let Some(name) = self.forced(end, true, false)
-        {
-            end = name;
+        let name = self.peek(end);
+        if versioned(self, end) {
+            // `use 5.036;` reads the number itself, and asks for what that perl has on
+            if pragma == Some(true)
+                && let Some(minor) = version_minor(&b[name..number_end(b, name)])
+            {
+                self.set_features(Features::bundle(minor));
+            }
+        } else if let Some(named) = self.forced(end, true, false) {
+            end = named;
             if versioned(self, end) {
-                let b = self.b;
                 let s = self.peek(end);
                 let version = number_end(b, s);
                 if version >= b.len() || is_space(b[version]) || matches!(b[version], b';' | b'{' | b'}') {
@@ -1603,9 +1700,60 @@ impl<'a> Lexer<'a> {
                     end = self.emit(Kind::Number, s, version);
                 }
             }
+            if let Some(on) = pragma {
+                self.pragma(&b[name..named], end, on);
+            }
         }
         self.expect = expect;
         end
+    }
+
+    /**
+    What `use module` (or, with `on` false, `no module`) says of the
+    features, its list starting at `from`: `use feature 'say'`, `use
+    experimental qw(signatures)`, `no feature ':all'`, and the modules
+    asked for signatures with `-signatures`.
+
+    Only a list of plain words is believed. One that is computed may
+    name a feature and turn nothing on, so it turns nothing on here
+    either; and a `no` that is computed turns everything off, which is
+    the reading that takes no name for a keyword.
+    */
+    fn pragma(&mut self, module: &[u8], from: usize, on: bool) {
+        let named = module == FEATURE || module == EXPERIMENTAL;
+        if !(named || on) {
+            return;
+        }
+        let rest = &self.b[from..self.b.len().min(from + PRAGMA_MAX)];
+        let words = memchr(b';', rest).and_then(|end| plain_list(&rest[..end]));
+        // `use module ()` asks the module for nothing
+        if on && rest.iter().filter(|c| !is_space(**c)).take_while(|c| **c != b';').eq(b"()") {
+            return;
+        }
+        let mut features = self.features;
+        if !named && module != EXPERIMENTAL_SIGNATURES {
+            if words.is_some_and(|words| words.contains(&SIGNATURES_FLAG)) && !features.has(Feature::Signatures) {
+                features = features.with(SIGNATURES).with(CLAIMED_SIGNATURES);
+            }
+            return self.set_features(features);
+        }
+        let listed = match words {
+            _ if module == EXPERIMENTAL_SIGNATURES => Some(SIGNATURES),
+            Some(words) if !on && words.is_empty() => None,
+            Some(words) => Some(words.into_iter().fold(Features::default(), |all, word| all.with(Features::named(word)))),
+            None if on => Some(Features::default()),
+            None => None,
+        };
+        features = match listed {
+            Some(listed) if on => features.with(listed),
+            Some(listed) => features.without(listed),
+            None => Features::default(),
+        };
+        // what perl's own pragma says of signatures is no module's claim
+        if listed.is_none_or(|listed| listed.has(Feature::Signatures)) {
+            features = features.without(CLAIMED_SIGNATURES);
+        }
+        self.set_features(features);
     }
 
     /**
@@ -1635,7 +1783,8 @@ impl<'a> Lexer<'a> {
         let mut proto = Proto::List;
         if self.at(self.peek(end)) == b'(' {
             let open = self.space(end);
-            (end, proto) = self.prototype(open);
+            let signature = keyword == Keyword::Method || self.features.has(Feature::Signatures);
+            (end, proto) = self.prototype(open, signature);
         }
         if let Some(name) = name {
             self.subs.insert(name, proto);
@@ -1647,12 +1796,19 @@ impl<'a> Lexer<'a> {
     The parentheses at `open` behind a sub's name. Holding nothing but
     the characters of a prototype they are one, or a signature of
     nameless parameters, which reads the same: each character is a token
-    of its own. Anything else is a signature, lexed as the code it is.
+    of its own.
+
+    Anything else is a signature, lexed as the code it is, where
+    `signature` says the file has signatures on. Where it has not, perl
+    reads the parentheses as one string to their closing one
+    (`scan_str` in `yyl_sub`), whatever it holds, and so does this: a
+    `#` or a quote in there opens nothing. That the text has two
+    readings is said in `split`.
 
     The parentheses may close on a later line, and then behind the
     bodies of the heredocs this line named, which are no part of them.
     */
-    fn prototype(&mut self, open: usize) -> (usize, Proto) {
+    fn prototype(&mut self, open: usize, signature: bool) -> (usize, Proto) {
         let b = self.b;
         let mut close = open + 1;
         loop {
@@ -1669,11 +1825,19 @@ impl<'a> Lexer<'a> {
             }
             close += 1;
         }
-        if self.at(close) != b')' {
+        let plain = self.at(close) == b')';
+        if !plain && signature {
+            // on a module's word alone, perl may still read a string here
+            self.out.split |= self.features.0 & CLAIMED_SIGNATURES.0 != 0;
             self.signature = Some(Signature { parameter: true, nest: 0 });
             return (self.emit(Kind::Punct, open, open + 1), Proto::List);
         }
-        let (before, behind) = self.around_gap(open + 1, close);
+        if !plain {
+            self.out.split = true;
+            close = self.delimited(open).unwrap_or_else(|| self.unclosed()) - 1;
+        }
+        // what a call takes, read before the tokens are given and the bodies with them
+        let (before, behind) = self.around_gap((open + 1).min(close), close);
         let inside = b[before.0..before.1].iter().chain(&b[behind.0..behind.1]);
         let mut first = inside.filter(|c| !is_space(**c)).skip_while(|c| **c == b';');
         let proto = match first.next() {
@@ -1682,6 +1846,9 @@ impl<'a> Lexer<'a> {
             Some(b'*') => Proto::Glob,
             Some(_) => Proto::List,
         };
+        if !plain {
+            return (self.emit(Kind::SingleQuoted, open, close + 1), proto);
+        }
         let mut at = open;
         while at <= close {
             at = self.space(at);
@@ -1895,6 +2062,108 @@ fn is_utf16(b: &[u8]) -> bool {
         [first, 0, third, 0, ..] => first_line > 3 && third != 0 && !UTF16_NOT_FIRST.contains(&first),
         _ => false,
     }
+}
+
+impl Features {
+    const fn of(features: &[Feature]) -> Self {
+        let mut bits = 0;
+        let mut i = 0;
+        while i < features.len() {
+            bits |= 1 << features[i] as u16;
+            i += 1;
+        }
+        Self(bits)
+    }
+
+    const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    const fn has(self, feature: Feature) -> bool {
+        self.0 & (1 << feature as u16) != 0
+    }
+
+    /// What `use v5.minor` turns on, everything else off.
+    const fn bundle(minor: u32) -> Self {
+        match minor {
+            0..=9 => Self(0),
+            10..=15 => BUNDLE_5_10,
+            16..=35 => BUNDLE_5_16,
+            36..=39 => BUNDLE_5_36,
+            _ => BUNDLE_5_40,
+        }
+    }
+
+    /// What a word of a pragma's list names: a feature, or a bundle of
+    /// them (`:5.10`, `:all`); nothing where it is neither.
+    fn named(word: &[u8]) -> Self {
+        match word.strip_prefix(b":") {
+            Some(bundle) if bundle == BUNDLE_ALL => EVERY_FEATURE,
+            Some(bundle) => version_minor(bundle).map_or(Self(0), Self::bundle),
+            None => str::from_utf8(word).ok().and_then(|name| Feature::from_str(name).ok()).map_or(Self(0), |f| Self::of(&[f])),
+        }
+    }
+}
+
+/**
+The minor version a perl version number names, where its major is 5:
+36 of `v5.36`, `5.36.1` and `5.036`, 10 of `5.010_001` and of `5.01`.
+*/
+fn version_minor(version: &[u8]) -> Option<u32> {
+    let dotted = version.first() == Some(&b'v');
+    let mut parts = version[usize::from(dotted)..].split(|&c| c == b'.');
+    let number = |part: &[u8]| str::from_utf8(part).ok().and_then(|digits| digits.parse::<u32>().ok());
+    if number(parts.next()?) != Some(5) {
+        return None;
+    }
+    let Some(minor) = parts.next() else { return Some(0) };
+    if dotted || parts.next().is_some() {
+        return number(minor);
+    }
+    // a decimal fraction: three digits to the minor version
+    let digits = minor.iter().filter(|c| c.is_ascii_digit()).take(3);
+    let (value, count) = digits.fold((0, 0), |(value, count), c| (value * 10 + u32::from(c - b'0'), count + 1));
+    Some(value * 10u32.pow(3 - count))
+}
+
+/**
+The words of a pragma's list, where it is nothing but words: quoted
+ones (`'say'`, `"say"`), the words of a `qw`, and bare ones behind a
+`-`, with commas and parentheses between them. `None` for a list that
+holds anything else, which may come to any value when perl runs it.
+*/
+fn plain_list(list: &[u8]) -> Option<Vec<&[u8]>> {
+    let wordy = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b':' | b'.' | b'-');
+    let mut words = Vec::new();
+    let mut at = 0;
+    while at < list.len() {
+        let c = list[at];
+        if is_space(c) || matches!(c, b',' | b'(' | b')') {
+            at += 1;
+        } else if c == b'\'' || c == b'"' {
+            let close = at + 1 + memchr(c, &list[at + 1..])?;
+            words.push(&list[at + 1..close]);
+            at = close + 1;
+        } else if c == b'-' {
+            let end = at + 1 + list[at + 1..].iter().take_while(|c| wordy(c)).count();
+            words.push(&list[at..end]);
+            at = end;
+        } else if list[at..].starts_with(QW) {
+            let open = at + QW.len() + list[at + QW.len()..].iter().take_while(|c| is_space(**c)).count();
+            let delim = *list.get(open).filter(|c| c.is_ascii_punctuation())?;
+            let close = OPENERS.iter().position(|&o| o == delim).map_or(delim, |k| CLOSERS[k]);
+            let end = open + 1 + memchr(close, &list[open + 1..])?;
+            words.extend(list[open + 1..end].split(|c| is_space(*c)).filter(|word| !word.is_empty()));
+            at = end + 1;
+        } else {
+            return None;
+        }
+    }
+    words.iter().all(|word| word.iter().all(wordy)).then_some(words)
 }
 
 /// perl's white space: the five of ASCII and the vertical tab.
@@ -2751,9 +3020,9 @@ mod tests {
             ]
         );
         assert_eq!(of_kind(src, K::LineComment), ["# '"]);
-        // a signature is code: names, defaults, and a pattern in a default
+        // with signatures on, a signature is code: names, defaults, and a pattern in a default
         assert_eq!(
-            code("sub h($x, $y = /2/, @r) { 3 }")[3..10],
+            code("use v5.36; sub h($x, $y = /2/, @r) { 3 }")[6..13],
             [
                 (K::Variable, "$x"),
                 (K::Punct, ","),
@@ -2764,7 +3033,10 @@ mod tests {
                 (K::Variable, "@r"),
             ]
         );
-        assert_eq!(texts("sub ($a, $, %o) { }"), ["sub", "(", "$a", ",", "$", ",", "%o", ")", "{", "}"]);
+        assert_eq!(
+            texts("use feature 'signatures'; sub ($a, $, %o) { }")[4..],
+            ["sub", "(", "$a", ",", "$", ",", "%o", ")", "{", "}"]
+        );
         assert_eq!(texts("method m($y //= 1) { }")[3..6], ["$y", "//=", "1"]);
         // attributes, each with its parameter as one string
         assert_eq!(code("sub g :lvalue :Foo(a (b) 'c) { 2 } /x/"), [
@@ -2933,6 +3205,72 @@ mod tests {
         assert_eq!(v.tokens[0], Token::new(K::Whitespace, 0, 3));
         assert_eq!(v.unknown, 0);
         assert_eq!(lex("1\u{c}\u{b}2").tokens[1].kind, K::Whitespace);
+    }
+
+    /// Without signatures the parentheses behind a sub's name are one
+    /// string to perl, whatever they hold. (PERL-12)
+    #[test]
+    fn a_signature_is_code_where_the_file_turns_signatures_on() {
+        let string = |src: &str| {
+            let v = check_partition(src);
+            (v.tokens.iter().filter(|t| t.kind == K::SingleQuoted).map(|t| t.text(src).to_owned()).collect::<Vec<_>>(), v.split)
+        };
+        assert_eq!(string("sub f (#) { 1 } print 1;\n"), (vec!["(#)".to_owned()], true));
+        assert_eq!(of_kind("sub f (#) { 1 } print 1;\n", K::LineComment), [""; 0]);
+        assert_eq!(string("sub f ( ' ) { 1 } print 1; sub g ( ' ) { 1 }").0, ["( ' )", "( ' )"]);
+        assert_eq!(string("my $f = sub (#) { 1 }; print 1;\n").0, ["(#)"]);
+        assert_eq!(string("sub f ($x, $y = 5) { }"), (vec!["($x, $y = 5)".to_owned()], true));
+        // what the first character says of a call is kept
+        assert_eq!(of_kind("sub b(&x) { } b { 1 } /x/, 1;", K::Regex), ["/x/"]);
+        // one that never closes runs to the end, as perl has it
+        assert!(check_partition("sub f (x { 1 }").unterminated);
+        // a prototype is no second reading
+        assert!(!check_partition("sub f ($$) { } sub g () { }").split);
+        // every way a file turns signatures on
+        for on in [
+            "use feature 'signatures';",
+            "use feature qw(say signatures);",
+            "use feature ':5.36';",
+            "use feature qw(:all);",
+            "use experimental 'signatures';",
+            "use experimental::signatures;",
+            "use v5.36;",
+            "use 5.036;",
+            "use 5.36.0;",
+            "use Mojo::Base -signatures;",
+            "use Mojo::Base 'Mojolicious', -signatures;",
+        ] {
+            let src = format!("{on} sub f ($x = \")\") {{ 1 }} print 1; #\")\n");
+            let v = check_partition(&src);
+            // a module's word for it is believed, and said to be a module's
+            assert_eq!(v.split, on.contains("Mojo"), "{on}");
+            assert_eq!(of_kind(&src, K::DoubleQuoted), ["\")\""], "{on}");
+        }
+        // and the ways that do not: an older perl, another feature, a list that is computed
+        for off in [
+            "use v5.34;",
+            "use 5.010;",
+            "use feature 'say';",
+            "use feature grep { 0 } 'signatures';",
+            "use feature 'signatures' x 0;",
+            "use feature 'signatures'; no feature 'signatures';",
+            "use v5.36; no feature ':all';",
+            "use v5.36; use v5.10;",
+            "use v5.36; no feature grep { 1 } 'say';",
+            "{ use feature 'signatures'; }",
+            "use feature ();",
+            "use feature ( ) ; use feature;",
+            "sub g { use v5.36; [1] } ",
+            "s/a/use feature 'signatures'; 1/e;",
+        ] {
+            let src = format!("{off} sub f (#) {{ 1 }} print 1;\n");
+            assert!(check_partition(&src).split, "{off}");
+            assert_eq!(of_kind(&src, K::LineComment), [""; 0], "{off}");
+        }
+        // inside its block the pragma holds
+        assert!(!check_partition("{ use feature 'signatures'; sub f ($x) { } }").split);
+        assert_eq!(version_minor(b"5.010_001"), Some(10));
+        assert_eq!((version_minor(b"5.01"), version_minor(b"v5"), version_minor(b"6.0"), version_minor(b"v5.8.1")), (Some(10), Some(0), None, Some(8)));
     }
 
     /// perl decodes UTF-16 before it reads a line; the tokens are of

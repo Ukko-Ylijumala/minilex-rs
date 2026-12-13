@@ -74,8 +74,9 @@ comment is where perl has one and a string ends where perl ends it.
   interpolates.
 - **Subs.** A prototype is its characters, a
   [`Kind::Punct`](crate::Kind::Punct) each, so that `($$)` holds no
-  variable; a signature is code, defaults included; an attribute's
-  parameter (`:Foo(...)`) is one string.
+  variable; a signature is code, defaults included, where the file
+  turns signatures on (see below); an attribute's parameter
+  (`:Foo(...)`) is one string.
 - **Recovery.** A file perl would refuse is still lexed. A string, a
   pattern, a heredoc or a format the text ends in: each sets
   [`Lexed::unterminated`](crate::Lexed::unterminated). A byte no token
@@ -104,15 +105,36 @@ code. perl takes it from behind the substitution's last line when the
 code has no line left for it; that is not followed, and
 [`Lexed::unterminated`](crate::Lexed::unterminated) is set.
 
-## One reading, but for one place
+## Where a text has two readings
 
-The reading is perl 5.38's. What a newer perl reads otherwise is
-`'` between two names: the package separator of perl 4, so that
-`isn't` is one name and `$main'x` one variable. From 5.42 on a file can
-turn that off (`use v5.42`), and then `isn` is a name and `'t` opens a
-string. The lexer reads the one name, which hides nothing, and sets
-[`Lexed::split`](crate::Lexed::split) where such a name stands in the
-code.
+The reading is perl 5.38's, with the features on that the file itself
+turns on. Where the text reads differently to another perl, or to this
+one with a feature the lexer cannot see turned on, one reading is made
+and [`Lexed::split`](crate::Lexed::split) is set:
+
+- **`'` between two names.** The package separator of perl 4, so that
+  `isn't` is one name and `$main'x` one variable. From 5.42 on a file
+  can turn that off (`use v5.42`), and then `isn` is a name and `'t`
+  opens a string. The lexer reads the one name, which hides nothing.
+- **The parentheses behind a sub's name.** With signatures on they are
+  code; without, perl reads them as one string to the closing
+  parenthesis, whatever stands in it, so that the `#` of `sub f (#)`
+  opens no comment. Signatures are on behind `use feature
+  'signatures'`, `use v5.36` or later, `use experimental
+  'signatures'`, to the end of the block the pragma stands in, and
+  always for a `method`. Anywhere else parentheses that hold more than
+  a prototype are one [`Kind::SingleQuoted`](crate::Kind::SingleQuoted),
+  and the flag says that a perl with signatures on by other means (a
+  module that imports them, the command line) reads code there. A
+  module asked for them with `-signatures` (`use Mojo::Base
+  -signatures`) is taken at its word and the signature read as code,
+  with the flag set all the same: what a module of that name does is
+  not in the text.
+
+A pragma is believed where its list is plain words (`'say'`,
+`qw(say state)`, `':5.10'`). A list that is computed may name a
+feature and turn nothing on, so it turns nothing on for the lexer, and
+a `no feature` with such a list turns every feature off.
 
 The words a feature turns on (`say`, `state`, `try`, `class`, `field`)
 are read as the keywords they are with it, whether or not the file asks
