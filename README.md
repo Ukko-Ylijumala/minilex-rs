@@ -78,10 +78,14 @@ The frame is one for every language, and each language is a feature:
   a pattern from a division, a block from a hash and a handle read from
   a comparison. POD as a comment; quoting words with any delimiter, and
   the places where `q`, `s` and `y` quote nothing; heredocs as a name
-  and a body, with the code between them read; formats; the text after
-  `__END__`; the replacement of an `s///e` lexed as the code it is; the
-  subs a file declares and their prototypes remembered. `perl::words`
-  is perl's keywords, for telling `print` from a name.
+  and a body, with the code between them read; formats, their
+  arguments as code; the text after `__END__`; the replacement of an
+  `s///e` lexed as the code it is; the subs a file declares and their
+  prototypes remembered, and the features it turns on (`use v5.36`,
+  `use feature`), which say what `say` and `try` are and whether a
+  sub's parentheses are a signature. Where the text has a second
+  reading the lexer cannot rule out, `Lexed::split` is set.
+  `perl::words` is perl's keywords, for telling `print` from a name.
 
 Input is bytes: a `&str`, or what was read of a file that may not be
 UTF-8. Every delimiter is ASCII, so in UTF-8 text a token starts and
@@ -185,8 +189,10 @@ assert_eq!(names, ["evil", "__END__"]);
 - Not perl. Perl is lexed by what its names are, and perl knows the
   subs a module exports where a lexer knows only the ones the file
   declares. A name from elsewhere is read as perl reads a name it has
-  not seen (see the `perl` module's docs for what follows from that).
-  What a Perl string or pattern interpolates stays inside its token.
+  not seen, and `Lexed::split` is set where a pattern or a heredoc
+  rests on such a guess (see the `perl` module's docs for what follows
+  from that). What a Perl string or pattern interpolates stays inside
+  its token; UTF-16 source is flagged (`Lexed::transcoded`), not read.
 
 ## Installation
 
