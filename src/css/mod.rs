@@ -40,15 +40,25 @@ are a name's, all of them: the syntax leaves a few characters out
 (the no-break space among them), and telling them apart takes text that
 is known to be UTF-8.
 
-A byte order mark at the start is a token of white space. What the file
-is encoded in (an `@charset`, a header) is not looked at; every
-delimiter is ASCII, so any encoding that keeps ASCII in place lexes the
-same.
+A byte order mark at the start is a token of white space. The lexer
+reads bytes, and every delimiter is ASCII, so an encoding in which a
+byte of ASCII is always the character it looks like (UTF-8, the
+single-byte ones, EUC-JP) lexes the same as the text the browser
+decodes.
 
-UTF-16 does not. A sheet that starts with its byte order mark, or
-without one with a character of which one byte is a NUL, is lexed as
-the bytes it is, and [`Lexed::transcoded`](crate::Lexed::transcoded)
-says that the browser reads another text: decode it, and lex that.
+Others do not, and [`Lexed::transcoded`](crate::Lexed::transcoded) says
+so where the sheet itself does: decode it, and lex that.
+
+- UTF-16: a sheet that starts with its byte order mark, or without one
+  with a character of which one byte is a NUL.
+- GBK, GB18030, Big5, Shift_JIS and ISO-2022-JP, named by an
+  `@charset "...";` at the very start of the sheet. The second byte of
+  a character there may be a backslash, a brace or a backtick, so
+  `"\x81\"` is a closed string of one character to the browser and an
+  escaped quote here.
+
+An encoding that only a header or the page that links the sheet names
+is not in the bytes, and is the caller's to know.
 
 ## Where two engines differ
 

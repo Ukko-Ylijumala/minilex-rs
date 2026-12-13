@@ -15,6 +15,10 @@ stay the file's: `\r`, `\f` and `\r\n` are each a line break, and a NUL
 is the replacement character it would become, which a name may hold.
 */
 
+use std::str::{self, FromStr};
+
+use strum::EnumString;
+
 use crate::css::value::unescape;
 use crate::scan::{BLOCK_OPEN, BOM, block_comment_end, space_end};
 use crate::token::{Kind, Lexed};
@@ -34,11 +38,59 @@ static URL: &[u8] = b"url";
 /// decodes what follows one as UTF-16 whatever else is declared.
 static BOM_UTF16: [&[u8]; 2] = [b"\xff\xfe", b"\xfe\xff"];
 
+/// What declares a sheet's encoding, byte for byte and at its very
+/// start: no other spelling of it declares anything.
+static CHARSET: &[u8] = b"@charset \"";
+/// What ends that declaration.
+static CHARSET_END: &[u8] = b"\";";
+/// How far the end of the declaration is looked for.
+const CHARSET_MAX: usize = 1024;
+
 /// How many hex digits an escape reads at most.
 pub(crate) const ESCAPE_DIGITS: usize = 6;
 
 /// The token vector's opening reservation, as bytes of source per token.
 const BYTES_PER_TOKEN: usize = 4;
+
+/* ===== types ===== */
+
+/**
+The encodings of the Encoding Standard in which a byte of ASCII is not
+always the character it is in ASCII, by the labels a sheet may name
+them with. In the double-byte ones the second byte of a character runs
+through `\`, the quotes' neighbours and the braces; ISO-2022-JP spells
+whole characters in ASCII bytes; and the last group decodes to nothing
+but replacement characters.
+*/
+#[derive(Debug, Clone, Copy, EnumString)]
+#[strum(ascii_case_insensitive)]
+enum Moving {
+    #[strum(
+        serialize = "gbk", serialize = "gb2312", serialize = "chinese", serialize = "csgb2312",
+        serialize = "csiso58gb231280", serialize = "gb_2312", serialize = "gb_2312-80",
+        serialize = "iso-ir-58", serialize = "x-gbk"
+    )]
+    Gbk,
+    #[strum(serialize = "gb18030")]
+    Gb18030,
+    #[strum(
+        serialize = "big5", serialize = "big5-hkscs", serialize = "cn-big5", serialize = "csbig5",
+        serialize = "x-x-big5"
+    )]
+    Big5,
+    #[strum(
+        serialize = "shift_jis", serialize = "shift-jis", serialize = "sjis", serialize = "csshiftjis",
+        serialize = "ms932", serialize = "ms_kanji", serialize = "windows-31j", serialize = "x-sjis"
+    )]
+    ShiftJis,
+    #[strum(serialize = "iso-2022-jp", serialize = "csiso2022jp")]
+    Iso2022Jp,
+    #[strum(
+        serialize = "replacement", serialize = "csiso2022kr", serialize = "hz-gb-2312",
+        serialize = "iso-2022-cn", serialize = "iso-2022-cn-ext", serialize = "iso-2022-kr"
+    )]
+    Replacement,
+}
 
 /* ===== the lexer ===== */
 
@@ -68,7 +120,7 @@ pub fn lex(text: impl AsRef<[u8]>) -> Lexed {
     if Lexed::too_long(b.len()) {
         return Lexed::unaddressable();
     }
-    let mut out = Lexed { tagless: true, transcoded: is_utf16(b), ..Lexed::default() };
+    let mut out = Lexed { tagless: true, transcoded: is_utf16(b) || declares_moving(b), ..Lexed::default() };
     out.reserve(b.len() / BYTES_PER_TOKEN);
     let mut at = 0;
     if b.starts_with(BOM) {
@@ -92,6 +144,22 @@ the text the browser reads closes.
 */
 fn is_utf16(b: &[u8]) -> bool {
     BOM_UTF16.iter().any(|bom| b.starts_with(bom)) || matches!(b, [0, c, ..] | [c, 0, ..] if *c != 0)
+}
+
+/**
+Whether `b` declares an encoding that does not keep ASCII in place
+([`Moving`]): `@charset "label";` as the first bytes of the sheet,
+which is the one way a sheet names its own. A header may name another
+and wins where there is one, so this is what the sheet says, not what
+the browser does; a label of UTF-16 here is read as UTF-8 by the
+syntax, and is none of them.
+*/
+fn declares_moving(b: &[u8]) -> bool {
+    let Some(rest) = b.strip_prefix(CHARSET) else { return false };
+    let rest = &rest[..rest.len().min(CHARSET_MAX)];
+    let Some(len) = rest.windows(CHARSET_END.len()).position(|w| w == CHARSET_END) else { return false };
+    let label = rest[..len].trim_ascii();
+    str::from_utf8(label).is_ok_and(|label| Moving::from_str(label).is_ok())
 }
 
 /// The one token at `i`, pushed; where the next one starts.
@@ -620,6 +688,37 @@ mod tests {
             assert!(!lex(src).transcoded, "{src:?}");
         }
         assert!(!lex(b"\xff").transcoded && !lex(b"\xfe\xfea").transcoded);
+    }
+
+    /// A sheet that declares an encoding whose characters hold ASCII
+    /// bytes says so too: a quote may be half a character there.
+    #[test]
+    fn a_declared_encoding_that_moves_ascii() {
+        // in GBK the string is one character, and rule `b` applies
+        let src = b"@charset \"gbk\";a{content:\"\x81\x5c\"} b{background:url(//x/y)} /*\"*/";
+        let v = lex(src);
+        assert!(v.transcoded && v.literal_spans().is_empty());
+        for label in ["GBK", "gb2312", " Big5 ", "shift_jis", "SJIS", "windows-31j", "gb18030", "iso-2022-jp", "hz-gb-2312"] {
+            assert!(lex(format!("@charset \"{label}\";a{{}}")).transcoded, "{label}");
+        }
+        for src in [
+            "@charset \"utf-8\";a{}",
+            "@charset \"windows-1252\";a{}",
+            "@charset \"euc-kr\";a{}",
+            "@charset \"utf-16le\";a{}",
+            "@charset \"nothing known\";a{}",
+            // not the declaration: another case, another quote, another place, no end
+            "@CHARSET \"gbk\";a{}",
+            "@charset 'gbk';a{}",
+            "@charset  \"gbk\";a{}",
+            " @charset \"gbk\";a{}",
+            "@charset \"gbk\" ;a{}",
+            "@charset \"gbk",
+        ] {
+            assert!(!lex(src).transcoded, "{src}");
+        }
+        let far = format!("@charset \"{}gbk\";", " ".repeat(2000));
+        assert!(!lex(far).transcoded);
     }
 
     /// No input takes more than a pass: every scan here ends where its
