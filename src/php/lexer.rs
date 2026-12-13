@@ -17,6 +17,8 @@ the end of the text from every comment, from every return to markup or
 from every `{$` is quadratic in a large file that has thousands of them.
 */
 
+use std::mem;
+
 use memchr::memchr3;
 
 use crate::scan::{
@@ -65,6 +67,13 @@ const MAX_INTERPOLATION: usize = 1024;
 /// (`"{$a["{$b}"]}"` is two deep): past this the literal is read on as
 /// plain text and counted as cut.
 const MAX_NESTING: u32 = 8;
+
+/**
+What a search for an interpolation's end that found none may cost, as
+one byte of text read as plain for each this many searched: a text made
+of `${` would otherwise have a window searched from every one of them.
+*/
+const FAILED_SEARCH_SHARE: usize = 8;
 
 /* ===== types ===== */
 
@@ -121,6 +130,19 @@ impl Tags {
     }
 }
 
+/// What the reading of the interpolations in the text's literals leaves
+/// behind.
+#[derive(Debug, Default)]
+struct Braces {
+    /// An interpolation was opened and no end found for it
+    /// ([`scan_quoted`]).
+    cut: bool,
+    /// An interpolation that opens before here is not searched for its
+    /// end: the last search that found none has to be paid for first
+    /// ([`FAILED_SEARCH_SHARE`]).
+    quiet_until: usize,
+}
+
 /// Where the lexer goes on, and in what.
 enum Step {
     Code(usize),
@@ -145,6 +167,7 @@ struct Lexer<'a> {
     /// The last search for a tag from markup: where it started, and the
     /// tag it found.
     next_tag: Option<(usize, Option<usize>)>,
+    braces: Braces,
 }
 
 /* ===== the lexer ===== */
@@ -187,6 +210,7 @@ pub fn lex_as(text: impl AsRef<[u8]>, tags: Tags) -> Lexed {
         doubt: None,
         attribute: false,
         next_tag: None,
+        braces: Braces::default(),
     };
     lexer.out.reserve(b.len() / BYTES_PER_TOKEN);
     lexer.out.tagless = !may_script && find(b, 0, OPEN_TAG).is_none();
@@ -332,12 +356,11 @@ impl Lexer<'_> {
             return Step::Code(i + 1);
         }
         if let Some(kind) = quote_kind(c) {
-            let mut cut = false;
-            let end = quoted_end(b, i, c, &mut cut).unwrap_or_else(|| {
+            let end = quoted_end(b, i, c, &mut self.braces).unwrap_or_else(|| {
                 self.out.unterminated = true;
                 n
             });
-            self.out.unterminated |= cut;
+            self.out.unterminated |= mem::take(&mut self.braces.cut);
             self.out.push(kind, i, end);
             return Step::Code(end);
         }
@@ -347,12 +370,11 @@ impl Lexer<'_> {
            left in mid-merge as one string. Nothing wider is refused: a
            `<` before the `<<<` is a shift by a heredoc (`1<<<<<X`), which
            PHP runs. */
-        let mut cut = false;
         if rest.starts_with(HEREDOC)
             && !in_conflict_marker(b, i)
-            && let Some((end, nowdoc)) = heredoc_end(b, i, 0, &mut cut)
+            && let Some((end, nowdoc)) = heredoc_end(b, i, 0, &mut self.braces)
         {
-            self.out.unterminated |= end >= n || cut;
+            self.out.unterminated |= end >= n || mem::take(&mut self.braces.cut);
             let end = end.max(i + HEREDOC.len());
             self.out.push(if nowdoc { Kind::Nowdoc } else { Kind::Heredoc }, i, end);
             return Step::Code(end);
@@ -722,7 +744,7 @@ closes runs to the end of the text, which is the safe direction: more of
 a file counted as a literal hides nothing from a reader of the code,
 because a literal is not where code runs.
 */
-fn heredoc_end(b: &[u8], at: usize, nested: u32, cut: &mut bool) -> Option<(usize, bool)> {
+fn heredoc_end(b: &[u8], at: usize, nested: u32, braces: &mut Braces) -> Option<(usize, bool)> {
     let n = b.len();
     let mut k = at + HEREDOC.len();
     while matches!(b.get(k), Some(b' ' | b'\t')) {
@@ -787,17 +809,11 @@ fn heredoc_end(b: &[u8], at: usize, nested: u32, cut: &mut bool) -> Option<(usiz
                     j += 1;
                     continue;
                 };
-                match interpolation_end(b, open, nested) {
+                match interpolation_end(b, open, nested, braces) {
                     Some(end) => (inside, j) = (end, end),
                     // inside an interpolation there is no reading on
-                    None if nested > 0 => {
-                        *cut = true;
-                        return Some((n, nowdoc));
-                    }
-                    None => {
-                        *cut = true;
-                        j += 1;
-                    }
+                    None if nested > 0 => return Some((n, nowdoc)),
+                    None => j += 1,
                 }
             }
         }
@@ -821,13 +837,13 @@ A double-quoted or backtick literal interpolates, and its `{$...}` and
 so is `"{${system($_GET["c"])}}"`, the trick that runs a call inside a
 string.
 */
-fn quoted_end(b: &[u8], from: usize, q: u8, cut: &mut bool) -> Option<usize> {
-    scan_quoted(b, from, q, q != b'\'', 0, cut)
+fn quoted_end(b: &[u8], from: usize, q: u8, braces: &mut Braces) -> Option<usize> {
+    scan_quoted(b, from, q, q != b'\'', 0, braces)
 }
 
 /**
 The scan every quote style shares; `interpolates` reads `{$...}` and
-`${...}` as code. `cut` is set when an interpolation was opened and no end
+`${...}` as code. `braces.cut` is set when an interpolation was opened and no end
 found for it ([`braced_code_end`]): the literal is then read on as plain
 text, and where it ends is a guess. A quote inside the code the scan
 could not follow ends it early, and string and code are out of step from
@@ -838,20 +854,24 @@ stands in the text itself (0) is read on as plain text behind an
 interpolation that has no end; one inside an interpolation has no end
 itself then, and with it the interpolations around it have none.
 */
-fn scan_quoted(b: &[u8], from: usize, q: u8, interpolates: bool, nested: u32, cut: &mut bool) -> Option<usize> {
+fn scan_quoted(
+    b: &[u8],
+    from: usize,
+    q: u8,
+    interpolates: bool,
+    nested: u32,
+    braces: &mut Braces,
+) -> Option<usize> {
     let mut i = from + 1;
     while i < b.len() {
         match b[i] {
             b'\\' => i += 2,
             c if c == q => return Some(i + 1),
             b'{' | b'$' if interpolates => match opens_braces(b, i) {
-                Some(open) => match interpolation_end(b, open, nested) {
+                Some(open) => match interpolation_end(b, open, nested, braces) {
                     Some(end) => i = end,
                     None if nested > 0 => return None,
-                    None => {
-                        *cut = true;
-                        i += 1;
-                    }
+                    None => i += 1,
                 },
                 None => i += 1,
             },
@@ -866,13 +886,32 @@ Where the interpolation whose `{` is at `open` ends, for a literal that
 stands inside `nested` others: [`braced_code_end`] for one in the text
 itself, each with a window of its own; inside an interpolation the rest
 of the window that one was given, and nothing past [`MAX_NESTING`].
+
+`None` where it has no end, and `braces.cut` is set. In the text itself
+a search that found none is paid for before the next is made: the
+openers in the bytes behind it, one byte for every
+[`FAILED_SEARCH_SHARE`] the search read, are given no search at all and
+read as plain text. The literal's extent is a guess from the first of
+them on, which `cut` has said already, and a text made of openers costs
+a few readings of its length where it cost a window from each.
 */
-fn interpolation_end(b: &[u8], open: usize, nested: u32) -> Option<usize> {
-    match nested {
-        0 => braced_code_end(b, open),
-        1..MAX_NESTING => braces_end(b, open, nested + 1),
+fn interpolation_end(b: &[u8], open: usize, nested: u32, braces: &mut Braces) -> Option<usize> {
+    let end = match nested {
+        0 if open < braces.quiet_until => None,
+        0 => {
+            let window = &b[..b.len().min(open.saturating_add(MAX_INTERPOLATION))];
+            let mut read = open;
+            let end = braces_end(window, open, 1, &mut read);
+            if end.is_none() {
+                braces.quiet_until = open + (read - open) / FAILED_SEARCH_SHARE;
+            }
+            end
+        }
+        1..MAX_NESTING => braces_end(b, open, nested + 1, &mut 0),
         _ => None,
-    }
+    };
+    braces.cut |= end.is_none();
+    end
 }
 
 /**
@@ -901,15 +940,19 @@ pub fn braced_code_end(b: &[u8], open: usize) -> Option<usize> {
         return None;
     }
     let b = &b[..b.len().min(open.saturating_add(MAX_INTERPOLATION))];
-    braces_end(b, open, 1)
+    braces_end(b, open, 1, &mut 0)
 }
 
-/// [`braced_code_end`] in the window `b` ends with, for the `{` at
-/// `open`, which stands `nested` interpolations deep (1 for one in a
-/// literal of the text itself).
-fn braces_end(b: &[u8], open: usize, nested: u32) -> Option<usize> {
+/**
+[`braced_code_end`] in the window `b` ends with, for the `{` at `open`,
+which stands `nested` interpolations deep (1 for one in a literal of the
+text itself). `read` is left at how far the search read when it found no
+end: at the `;` that ended it, and at the window's end otherwise.
+*/
+fn braces_end(b: &[u8], open: usize, nested: u32, read: &mut usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut i = open;
+    *read = b.len();
     while i < b.len() {
         match b[i] {
             b'{' => depth += 1,
@@ -925,16 +968,16 @@ fn braces_end(b: &[u8], open: usize, nested: u32) -> Option<usize> {
                whose end is not found ends the search here, so no later
                opener of it is tried again from this one. */
             q @ (b'\'' | b'"' | b'`') => {
-                i = scan_quoted(b, i, q, q != b'\'', nested, &mut false)?;
+                i = scan_quoted(b, i, q, q != b'\'', nested, &mut Braces::default())?;
                 continue;
             }
             /* and so is a heredoc, whose body holds what it likes down
                to its label; one that does not close inside the window
                is not followed */
             b'<' if b[i..].starts_with(HEREDOC) => {
-                let mut cut = false;
-                if let Some((end, _)) = heredoc_end(b, i, nested, &mut cut) {
-                    if cut || end >= b.len() {
+                let mut inner = Braces::default();
+                if let Some((end, _)) = heredoc_end(b, i, nested, &mut inner) {
+                    if inner.cut || end >= b.len() {
                         return None;
                     }
                     i = end;
@@ -954,7 +997,10 @@ fn braces_end(b: &[u8], open: usize, nested: u32) -> Option<usize> {
             }
             /* a statement's end: give the literal back to plain reading
                before a stray `{$` swallows a file */
-            b';' => return None,
+            b';' => {
+                *read = i;
+                return None;
+            }
             _ => {}
         }
         i += 1;
@@ -1127,6 +1173,12 @@ mod tests {
             // script elements with no `<?` behind them (PHP-8)
             ("x", "<script language=php>a</script>"),
             ("x", "<script language=php>a?>"),
+            // interpolations that have no end, a window's search from each (P10)
+            ("<?php $s = \"", "${"),
+            ("<?php $s = \"", "{$a "),
+            ("<?php $s = <<<X\n", "{$a "),
+            ("<?php ", "\"{$a\"b"),
+            ("<?php $s = \"", "{$'{$\"{$`"),
         ] {
             for tags in HOSTS {
                 let text = format!("{head}{}", unit.repeat(1_000_000 / unit.len()));
