@@ -201,6 +201,9 @@ struct Lexer<'a> {
     /// From the end of the last heredoc's name to the end of its line:
     /// there a carriage return breaks the line as a line feed does.
     cr_line: (usize, usize),
+    /// For each quote a heredoc's name may stand in (`"`, `'` and the
+    /// backtick), a stretch of a line known to hold none that closes.
+    no_quote: [(usize, usize); 3],
     /// A stretch of a line known to hold no `>`.
     no_angle: (usize, usize),
     /// How many substitutions' code the walk is inside.
@@ -249,6 +252,7 @@ pub fn lex(text: impl AsRef<[u8]>) -> Lexed {
         gap: None,
         bodies: Vec::new(),
         cr_line: (0, 0),
+        no_quote: [(0, 0); 3],
         no_angle: (0, 0),
         depth: 0,
     };
@@ -1071,14 +1075,29 @@ impl<'a> Lexer<'a> {
         s += usize::from(indented);
         let quote = s + b[s..].iter().take_while(|&&c| c == b' ' || c == b'\t').count();
         let (kind, label, end) = if matches!(self.at(quote), b'"' | b'\'' | b'`') {
-            // the name is quoted on this line, a backslash keeping the next byte
-            let line = newline(b, quote);
-            let mut close = quote + 1;
-            while close < line && b[close] != b[quote] {
-                close += 1 + usize::from(b[close] == b'\\');
-            }
-            if close >= line {
+            /* the name is quoted on this line, a backslash keeping the next
+               byte; a line found to have no closing quote is not walked
+               again for the next `<<` on it */
+            let memo = match b[quote] {
+                b'"' => 0,
+                b'\'' => 1,
+                _ => 2,
+            };
+            let (from, to) = self.no_quote[memo];
+            if (from..to).contains(&quote) {
                 return None;
+            }
+            let mut close = quote + 1;
+            loop {
+                let c = self.at(close);
+                if close >= b.len() || c == b'\n' || (c == b'\\' && matches!(self.at(close + 1), b'\n' | 0)) {
+                    self.no_quote[memo] = (quote, close);
+                    return None;
+                }
+                if c == b[quote] {
+                    break;
+                }
+                close += 1 + usize::from(c == b'\\');
             }
             let kind = match b[quote] {
                 b'\'' => Kind::Nowdoc,
@@ -2916,6 +2935,14 @@ mod tests {
             "{\"", "s{a}{s{a}{", "print <<A . q{\n", "f <", "$x{", "$x[", "${ a", "y ", "q\u{ab}", "$ ",
         ] {
             let src = unit.repeat(400_000 / unit.len());
+            let t0 = Instant::now();
+            let v = check_partition(&src);
+            assert!(t0.elapsed() < Duration::from_secs(2), "{unit:?} took {:?}", t0.elapsed());
+            assert!(!v.tokens.is_empty());
+        }
+        // one long line of heredoc names, closed and not, at a size where a pass per name shows (PERL-6)
+        for unit in ["<<\"a\" . ", "x <<\"A", "<<~'' . ", "<<\"a <<'b <<`c "] {
+            let src = unit.repeat(800_000 / unit.len());
             let t0 = Instant::now();
             let v = check_partition(&src);
             assert!(t0.elapsed() < Duration::from_secs(2), "{unit:?} took {:?}", t0.elapsed());
