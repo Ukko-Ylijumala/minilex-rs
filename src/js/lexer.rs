@@ -27,9 +27,7 @@ end of the line when no `/` closes it; a line of many such is answered
 from a table made once for that line (`RegexLine`).
 */
 
-use std::cmp::Ordering;
-
-use memchr::memchr3;
+use memchr::{memchr_iter, memchr3};
 use strum::{EnumIter, EnumString, IntoStaticStr};
 
 use crate::scan::{BLOCK_OPEN, BOM, LINE_COMMENT, block_comment_end};
@@ -235,15 +233,24 @@ A `/` where an expression may start opens a literal that runs to the next
 Finding that out reads to the end of the line, and a line of a megabyte
 (minified code is one line) holding thousands of such `/` would be read
 that often. The table is one pass over the line from its end: for each
-byte, where the literal ends that a scan starting there, outside a class,
-would find. Each later question on that line is then one lookup.
+place a scan starts (the table's first byte, and the byte behind each
+`/`), where the literal ends that a scan starting there, outside a class,
+would find. That is an entry per `/` of the line, not one per byte.
+
+The lexer asks in the line's order, and each question drops the entries
+of the places it went past, counting the `/` between them: each later
+question on that line is then one lookup, and each `/` is counted once.
 */
 #[derive(Debug, Default)]
 struct RegexLine {
-    /// The text's offset of the table's first entry.
+    /// The text's offset of the table's first place.
     from: usize,
-    /// For the scan starting at `from + i`: the offset just past the
-    /// closing `/`, or 0 for none.
+    /// The line's end.
+    end: usize,
+    /// The place the last entry of `close` is of.
+    next: usize,
+    /// For each place from `next` on, the last place first: the offset
+    /// just past the closing `/`, or 0 for none.
     close: Vec<u32>,
 }
 
@@ -778,13 +785,13 @@ impl Lexer<'_> {
     */
     fn regex_end(&mut self, open: usize) -> Option<usize> {
         let b = self.b;
-        let close = match self.regex_line.close_from(open + 1) {
+        let close = match self.regex_line.close_from(b, open + 1) {
             Some(close) => close,
             None => match regex_close(b, open + 1, REGEX_DIRECT) {
                 Ok(close) => close,
                 Err(()) => {
                     self.regex_line = RegexLine::of(b, open + 1);
-                    self.regex_line.close_from(open + 1).flatten()
+                    self.regex_line.close_from(b, open + 1).flatten()
                 }
             },
         }?;
@@ -901,11 +908,12 @@ impl RegexLine {
     fn of(b: &[u8], from: usize) -> Self {
         let end = line_end(b, from);
         let len = end - from;
-        let mut close = vec![0u32; len];
+        let mut close = Vec::with_capacity(1 + memchr_iter(b'/', &b[from..end]).count());
         /* From the line's end back: what the scan finds from each byte,
-           outside a class (kept, as the table) and inside one (carried
-           along, since only the byte before needs it). The values at the
-           two bytes after the current one: a backslash skips one. */
+           outside a class (kept, as the table, where a scan starts) and
+           inside one (carried along, since only the byte before needs
+           it). The values at the two bytes after the current one: a
+           backslash skips one. */
         let (mut outside, mut inside) = ([0u32; 2], [0u32; 2]);
         for i in (0..len).rev() {
             let (out, ins) = match b[from + i] {
@@ -915,22 +923,34 @@ impl RegexLine {
                 b'/' => ((from + i + 1) as u32, inside[0]),
                 _ => (outside[0], inside[0]),
             };
-            close[i] = out;
+            if i == 0 || b[from + i - 1] == b'/' {
+                close.push(out);
+            }
             (outside, inside) = ([out, outside[0]], [ins, inside[0]]);
         }
-        Self { from, close }
+        Self { from, end, next: from, close }
     }
 
-    /// What the scan starting at `at` finds: `None` when the table is not
-    /// of that place, `Some(None)` when the line ends first.
-    fn close_from(&self, at: usize) -> Option<Option<usize>> {
-        let i = at.checked_sub(self.from)?;
-        match i.cmp(&self.close.len()) {
-            Ordering::Less => Some(Some(self.close[i] as usize).filter(|&end| end != 0)),
+    /**
+    What the scan starting at `at` finds: `None` when the table is not of
+    that place (another line, a byte no `/` stands before, a place before
+    the last one asked), `Some(None)` when the line ends first.
+    */
+    fn close_from(&mut self, b: &[u8], at: usize) -> Option<Option<usize>> {
+        if at == self.end {
             // the line's own end: nothing closes there
-            Ordering::Equal if !self.close.is_empty() => Some(None),
-            _ => None,
+            return (self.end > self.from).then_some(None);
         }
+        if at < self.next || at > self.end || (at > self.next && b[at - 1] != b'/') {
+            return None;
+        }
+        if at > self.next {
+            // the entries of `next` and of each place behind a `/` before `at`
+            let past = 1 + memchr_iter(b'/', &b[self.next..at - 1]).count();
+            self.close.truncate(self.close.len().saturating_sub(past));
+            self.next = at;
+        }
+        self.close.last().map(|&end| Some(end as usize).filter(|&end| end != 0))
     }
 }
 
@@ -1508,9 +1528,9 @@ mod tests {
     }
 
     /**
-    The table of a line answers as the scan does, from every byte of it,
-    and a line that asks often is read once: a megabyte of `/[` on one
-    line is a scan to the line's end from each `/` without it.
+    The table of a line answers as the scan does, from every place a scan
+    starts on it, and a line that asks often is read once: a megabyte of
+    `/[` on one line is a scan to the line's end from each `/` without it.
     */
     #[test]
     fn a_long_line_is_scanned_for_its_regular_expressions_once() {
@@ -1526,10 +1546,16 @@ mod tests {
                 line.push(alphabet[(seed % alphabet.len() as u64) as usize]);
             }
             for from in 0..line.len() {
-                let table = RegexLine::of(&line, from);
-                for at in from..line_end(&line, from) {
+                let mut table = RegexLine::of(&line, from);
+                let end = line_end(&line, from);
+                let places = 1 + line[from..end].iter().filter(|&&c| c == b'/').count();
+                assert!(table.close.len() <= places, "an entry per place, and no more");
+                for at in from..=end {
                     let scan = regex_close(&line, at, usize::MAX).unwrap();
-                    assert_eq!(table.close_from(at), Some(scan), "{:?} from {from} at {at}", line.escape_ascii());
+                    // the line's end, where it has one, and a place a scan starts
+                    let asked = if at == end { end > from } else { at == from || line[at - 1] == b'/' };
+                    let answer = table.close_from(&line, at);
+                    assert_eq!(answer, asked.then_some(scan), "{:?} from {from} at {at}", line.escape_ascii());
                 }
             }
         }
