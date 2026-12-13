@@ -243,7 +243,7 @@ pub fn lex(text: impl AsRef<[u8]>) -> Lexed {
         no_angle: (0, 0),
         depth: 0,
     };
-    lexer.out.tokens.reserve(b.len() / BYTES_PER_TOKEN);
+    lexer.out.reserve(b.len() / BYTES_PER_TOKEN);
     lexer.run()
 }
 

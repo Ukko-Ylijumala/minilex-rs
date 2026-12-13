@@ -101,7 +101,7 @@ pub fn lex(text: impl AsRef<[u8]>) -> Lexed {
         return Lexed::unaddressable();
     }
     let mut lexer = Lexer { b, out: Lexed { tagless: true, ..Lexed::default() }, strings: Vec::new() };
-    lexer.out.tokens.reserve(b.len() / BYTES_PER_TOKEN);
+    lexer.out.reserve(b.len() / BYTES_PER_TOKEN);
     lexer.run()
 }
 

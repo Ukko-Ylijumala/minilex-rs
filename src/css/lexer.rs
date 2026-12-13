@@ -65,7 +65,7 @@ pub fn lex(text: impl AsRef<[u8]>) -> Lexed {
         return Lexed::unaddressable();
     }
     let mut out = Lexed { tagless: true, ..Lexed::default() };
-    out.tokens.reserve(b.len() / BYTES_PER_TOKEN);
+    out.reserve(b.len() / BYTES_PER_TOKEN);
     let mut at = 0;
     if b.starts_with(BOM) {
         at = BOM.len();

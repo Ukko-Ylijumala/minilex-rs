@@ -240,7 +240,7 @@ pub fn lex_as(text: impl AsRef<[u8]>, goal: Goal) -> Lexed {
         fresh_line: true,
         regex_line: RegexLine::default(),
     };
-    lexer.out.tokens.reserve(b.len() / BYTES_PER_TOKEN);
+    lexer.out.reserve(b.len() / BYTES_PER_TOKEN);
     lexer.run()
 }
 

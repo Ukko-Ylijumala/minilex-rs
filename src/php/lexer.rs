@@ -137,7 +137,7 @@ pub fn lex_as(text: impl AsRef<[u8]>, tags: Tags) -> Lexed {
     }
     let may_script = has_script_tag(b);
     let mut lexer = Lexer { b, out: Lexed::default(), tags, may_script, script: false, doubt: None };
-    lexer.out.tokens.reserve(b.len() / BYTES_PER_TOKEN);
+    lexer.out.reserve(b.len() / BYTES_PER_TOKEN);
     lexer.out.tagless = !may_script && find(b, 0, OPEN_TAG).is_none();
     lexer.run()
 }

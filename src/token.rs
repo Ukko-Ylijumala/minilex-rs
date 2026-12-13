@@ -250,6 +250,16 @@ impl Lexed {
         len > u32::MAX as usize
     }
 
+    /**
+    Room for the tokens a text is expected to have, asked for before it is
+    read. A text of few tokens (one string of half a gigabyte) needs none
+    of it, so where the room is not to be had the vector grows as it
+    must instead of the process ending here.
+    */
+    pub(crate) fn reserve(&mut self, tokens: usize) {
+        let _ = self.tokens.try_reserve(tokens);
+    }
+
     pub(crate) fn push(&mut self, kind: Kind, start: usize, end: usize) {
         debug_assert!(end > start, "empty token");
         self.tokens.push(Token::new(kind, start as u32, end as u32));
