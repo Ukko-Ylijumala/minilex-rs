@@ -67,6 +67,8 @@ enum Ext {
     Php7,
     Php8,
     Phps,
+    Phar,
+    Pht,
     Js,
     Mjs,
     Cjs,
@@ -98,6 +100,10 @@ impl Lang {
     The language of the file at `path`, by its extension in any case.
     A file without one that says what it is may still name its
     interpreter: [`Lang::of_shebang`].
+
+    Only the last extension is read. A web server set up to hand
+    `a.php.jpg` to PHP by an extension in the middle of the name is the
+    caller's to know of.
     */
     pub fn of(path: impl AsRef<Path>) -> Self {
         let ext = path.as_ref().extension().and_then(|e| e.to_str());
@@ -181,6 +187,9 @@ mod tests {
             ("a.php", Lang::Php),
             ("a.PHTML", Lang::Php),
             ("lib/a.inc", Lang::Php),
+            ("a.phar", Lang::Php),
+            ("a.pht", Lang::Php),
+            ("a.php.jpg", Lang::Plain),
             ("a.min.js", Lang::Js),
             ("a.mjs", Lang::Js),
             ("style.CSS", Lang::Css),
