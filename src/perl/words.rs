@@ -8,7 +8,8 @@ whoever wants to tell them apart, a viewer for its colours first of all.
 
 The list is perl 5.38's own (`regen/keywords.pl`), the words a feature
 switches on among them (`say`, `try`, `class`): which features a file
-has on is not something its words say.
+has on is not something its words say. The lexer follows the pragmas
+that turn them on, and reads such a word as a name where none has.
 
 Where a name stands decides too, and that is the reader's to see: after
 `->` any name is a method, before `=>` and alone between the braces of a

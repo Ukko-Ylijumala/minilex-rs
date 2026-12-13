@@ -143,9 +143,13 @@ A pragma is believed where its list is plain words (`'say'`,
 feature and turn nothing on, so it turns nothing on for the lexer, and
 a `no feature` with such a list turns every feature off.
 
-The words a feature turns on (`say`, `state`, `try`, `class`, `field`)
-are read as the keywords they are with it, whether or not the file asks
-for the feature.
+The words a feature turns on (`say`, `state`, `try`, `class`, `field`,
+`given`, `isa` and the rest) are keywords where the file turns the
+feature on, by `use feature`, `use experimental` or the `use v5.N` that
+has it in its bundle, and behind `CORE::`. Anywhere else they are names
+like any other, as they are to perl, and what follows one is read as
+it is behind any name the text does not explain: a `/` behind such a
+`say` divides, and the flag is set.
 
 ## What a lexer cannot know
 

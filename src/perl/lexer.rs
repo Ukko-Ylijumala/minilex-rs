@@ -1586,7 +1586,8 @@ impl<'a> Lexer<'a> {
             && !is_letter(b, ascii)
             && Keyword::of(&b[i..ascii]).is_some_and(Keyword::is_quote);
         let end = if glued { ascii } else { ident_end(b, ascii) };
-        let keyword = Keyword::of(&b[i..end]);
+        // a word a feature turns on is a name like any other where the feature is off
+        let keyword = Keyword::of(&b[i..end]).filter(|word| feature_of(*word).is_none_or(|f| self.features.has(f)));
         let quote = keyword.is_some_and(Keyword::is_quote);
         if !quote && self.starts(end, PACKAGE_SEP) {
             let core = ident_end(b, end + PACKAGE_SEP.len());
@@ -2208,6 +2209,24 @@ impl Features {
             None => str::from_utf8(word).ok().and_then(|name| Feature::from_str(name).ok()).map_or(Self(0), |f| Self::of(&[f])),
         }
     }
+}
+
+/// The feature that makes `word` a keyword, for the words that are
+/// names without one (`keyword` in perl's `keywords.c`).
+const fn feature_of(word: Keyword) -> Option<Feature> {
+    use Keyword as K;
+    Some(match word {
+        K::Say => Feature::Say,
+        K::State => Feature::State,
+        K::Given | K::When | K::Default | K::Break => Feature::Switch,
+        K::Fc => Feature::Fc,
+        K::Evalbytes => Feature::Evalbytes,
+        K::Isa => Feature::Isa,
+        K::Try | K::Catch | K::Finally => Feature::Try,
+        K::Defer => Feature::Defer,
+        K::Class | K::Field | K::Method | K::Adjust => Feature::Class,
+        _ => return None,
+    })
 }
 
 /**
@@ -3138,7 +3157,7 @@ mod tests {
             texts("use feature 'signatures'; sub ($a, $, %o) { }")[4..],
             ["sub", "(", "$a", ",", "$", ",", "%o", ")", "{", "}"]
         );
-        assert_eq!(texts("method m($y //= 1) { }")[3..6], ["$y", "//=", "1"]);
+        assert_eq!(texts("use feature 'class'; method m($y //= 1) { }")[7..10], ["$y", "//=", "1"]);
         // attributes, each with its parameter as one string
         assert_eq!(code("sub g :lvalue :Foo(a (b) 'c) { 2 } /x/"), [
             (K::Ident, "sub"),
@@ -3157,7 +3176,10 @@ mod tests {
         assert_eq!(texts("my ($a, $b) : shared = 1; my $x :Foo(bar) = 1;"), [
             "my", "(", "$a", ",", "$b", ")", ":", "shared", "=", "1", ";", "my", "$x", ":", "Foo", "(bar)", "=", "1", ";"
         ]);
-        assert_eq!(code("class Foo :isa(Bar) { field $x :param = 1; }")[4], (K::SingleQuoted, "(Bar)"));
+        assert_eq!(
+            code("use feature 'class'; class Foo :isa(Bar) { field $x :param = 1; }")[8],
+            (K::SingleQuoted, "(Bar)")
+        );
         // elsewhere a `:` is the one of `?:`
         assert_eq!(code("$x ? $a : Foo(1)")[5], (K::Punct, "("));
         assert_eq!(code("my $x = $c ? $a :Foo(1)")[8], (K::Punct, "("));
@@ -3340,6 +3362,42 @@ mod tests {
         assert_eq!(of_kind("package A; sub f { 1 } package B; A::f /2/; ::f /2/;", K::Regex), ["/2/"]);
         assert_eq!(of_kind("package A { sub f { 1 } f /1/; } f /2/; package A; f /3/;", K::Regex), ["/1/", "/3/"]);
         assert_eq!(of_kind("sub A::f { 1 } { package A; f /1/; } f /2/; sub ::g { } g /3/;", K::Regex), ["/1/", "/3/"]);
+    }
+
+    /// A word a feature turns on is a keyword where the file turns the
+    /// feature on, and a name where it does not. (PERL-13)
+    #[test]
+    fn a_feature_word_is_a_name_without_its_feature() {
+        for src in [
+            "say / 2; print 1; #/;\n",
+            "try / 2; print 1; #/;\n",
+            "my $r = method / 2; print 1; #/;\n",
+            "use v5.36; { no feature 'say'; say / 2; print 1; #/;\n }",
+            "{ use feature 'say'; } say / 2; print 1; #/;\n",
+            "use feature 'say'; s{a}{no feature; 1}e; no feature 'say'; say / 2; print 1; #/;\n",
+        ] {
+            let v = check_partition(src);
+            assert_eq!(of_kind(src, K::Regex).iter().filter(|r| r.starts_with('/')).count(), 0, "{src}");
+            assert_eq!(of_kind(src, K::LineComment), ["#/;"], "{src}");
+            assert!(v.split, "{src}");
+        }
+        for src in [
+            "use feature 'say'; say /x/;",
+            "use v5.10; say /x/;",
+            "use 5.010; { say /x/; }",
+            "use feature qw(try); try { 1 } catch ($e) { 2 } /x/;",
+            "use experimental 'class'; class A { method m { } /x/; }",
+            "CORE::say /x/;",
+        ] {
+            let v = check_partition(src);
+            assert_eq!(of_kind(src, K::Regex), ["/x/"], "{src}");
+            assert!(!v.split, "{src}");
+        }
+        // where nothing hangs on the word, nothing is flagged
+        let src = "say 'a'; say $x; say for 1; state $n = 0; try { 1 } catch { 2 }; my $y = fc($x) / 2;";
+        assert!(!check_partition(src).split);
+        // a heredoc behind `say` is read as one all the same
+        assert_eq!(of_kind("say <<EOF;\nit's\nEOF\n", K::Heredoc), ["<<EOF", "it's\nEOF\n"]);
     }
 
     /// Without signatures the parentheses behind a sub's name are one
