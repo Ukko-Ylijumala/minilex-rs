@@ -134,8 +134,9 @@ for the feature.
   by rules of its own. Neither can be seen from the text.
 - **The encoding.** Every byte past ASCII is part of a name, with
   `use utf8` or without, so a character that is no letter is one too.
-  As a quote's delimiter such a character is taken whole where white
-  space stands before it (`q «...«`).
+  As a quote's delimiter such a character is taken whole (`q «...«`),
+  glued to the quoting word too unless it is a letter or a digit
+  (`q«...«` quotes, `qé` is a name).
 */
 
 mod lexer;

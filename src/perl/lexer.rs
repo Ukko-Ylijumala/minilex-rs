@@ -34,6 +34,7 @@ line (`gap`), and whatever scans across a line break steps over them.
 
 use std::collections::HashMap;
 use std::mem;
+use std::str;
 
 use memchr::memmem;
 use memchr::{memchr, memchr2, memchr3};
@@ -82,6 +83,9 @@ const OLD_PACKAGE_SEP: u8 = b'\'';
 const EVAL_FLAG: u8 = b'e';
 /// How deep substitutions inside each other's code are followed.
 const CODE_DEPTH: u32 = 8;
+
+/// The most bytes a character takes in UTF-8.
+const CHAR_MAX: usize = 4;
 
 /// The token vector's opening reservation, as bytes of source per token.
 const BYTES_PER_TOKEN: usize = 4;
@@ -1351,7 +1355,14 @@ impl<'a> Lexer<'a> {
     /// (`yyl_keylookup`).
     fn word(&mut self, i: usize) -> usize {
         let b = self.b;
-        let end = ident_end(b, i);
+        /* A quoting word ends where its ASCII does when what is glued
+           to it is no letter: perl quotes with that byte or character
+           (`q\xff...\xff`, `q«...«`). */
+        let ascii = i + b[i..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+        let glued = self.at(ascii) >= 0x80
+            && !is_letter(b, ascii)
+            && Keyword::of(&b[i..ascii]).is_some_and(Keyword::is_quote);
+        let end = if glued { ascii } else { ident_end(b, ascii) };
         let keyword = Keyword::of(&b[i..end]);
         let quote = keyword.is_some_and(Keyword::is_quote);
         if !quote && self.starts(end, PACKAGE_SEP) {
@@ -1827,6 +1838,18 @@ fn name_end(b: &[u8], from: usize, before_dollar: bool) -> usize {
     }
 }
 
+/// Whether a character past ASCII starts at `at` that is a letter or a
+/// digit: one a name goes on with for a perl that reads the text as
+/// UTF-8. Bytes that are no character are none.
+fn is_letter(b: &[u8], at: usize) -> bool {
+    let rest = &b[at..b.len().min(at + CHAR_MAX)];
+    let valid = match str::from_utf8(rest) {
+        Ok(text) => text,
+        Err(e) => str::from_utf8(&rest[..e.valid_up_to()]).unwrap_or_default(),
+    };
+    valid.chars().next().is_some_and(char::is_alphanumeric)
+}
+
 /// The delimiter at `at` and what closes it: its mirror image for a
 /// bracket, else itself. A character past ASCII is taken whole.
 fn delimiter(b: &[u8], at: usize) -> Delim<'_> {
@@ -2160,10 +2183,17 @@ mod tests {
            delimiter; without it a `#` is the delimiter */
         assert_eq!(texts("q # c\n (a); s {a} # c\n {b}x;"), ["q # c\n (a)", ";", "s {a} # c\n {b}x", ";"]);
         assert_eq!(code("q#a#")[0], (K::SingleQuoted, "q#a#"));
-        /* a delimiter past ASCII is taken whole, and closes itself; glued
-           to the word it is part of a name, as every such byte is */
+        /* a delimiter past ASCII is taken whole, and closes itself, glued
+           to the word as well (PERL-2); a letter there is part of a name */
         assert_eq!(code("q \u{ab}a\u{bb}b\u{ab} 1"), [(K::SingleQuoted, "q \u{ab}a\u{bb}b\u{ab}"), (K::Number, "1")]);
-        assert_eq!(code("q\u{ab}a\u{ab}"), [(K::Ident, "q\u{ab}a\u{ab}")]);
+        assert_eq!(code("q\u{ab}a#\u{ab}; 1"), [(K::SingleQuoted, "q\u{ab}a#\u{ab}"), (K::Punct, ";"), (K::Number, "1")]);
+        assert_eq!(code("s\u{ab}a\u{ab}b\u{ab}g")[0], (K::Regex, "s\u{ab}a\u{ab}b\u{ab}g"));
+        assert_eq!(code("q\u{e9}a\u{e9}"), [(K::Ident, "q\u{e9}a\u{e9}")]);
+        // a byte that is no character quotes too
+        let raw = b"my $x = q\xff#\xff; print 1;";
+        let v = lex(raw);
+        assert_eq!(v.tokens.iter().find(|t| t.kind == K::SingleQuoted).map(|t| t.of(raw)), Some(&b"q\xff#\xff"[..]));
+        assert!(v.comment_spans().is_empty());
         // before `=>`, as a method and alone in a subscript these words quote nothing
         assert_eq!(
             of_kind("(s => 1, q => 2, y => 3, m => 4, tr => 5); $o->s(1); $h{q}", K::Ident),
@@ -2768,7 +2798,7 @@ mod tests {
             "{", "}", "(", "[", "<", "< ", "<<", "<<A ", "<<A\n", "<<\"", "${", "$#{", "@{", "s{a}{", "s{a}{}e ", "}e", "s/a/", "q{", "'",
             "\"", "`", "/", "/ ", "=pod\n", "\n=cut", "=", "sub f(", "sub(", ":a(", "my $x :", "->", "-e ", "$", "$$", "::", "'a",
             "a'", "print $x ", "{'a',", "{q ", "map {", "x=", "1.", "v1.", "#", "# \n", "format =\n", "__END__", "\u{4}", "\\", "?",
-            "{\"", "s{a}{s{a}{", "print <<A . q{\n", "f <", "$x{", "$x[", "${ a", "y ",
+            "{\"", "s{a}{s{a}{", "print <<A . q{\n", "f <", "$x{", "$x[", "${ a", "y ", "q\u{ab}", "$ ",
         ] {
             let src = unit.repeat(400_000 / unit.len());
             let t0 = Instant::now();
