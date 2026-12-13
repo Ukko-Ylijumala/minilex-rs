@@ -33,7 +33,8 @@ static CLOSE_TAG: &[u8] = b"?>";
 /// What follows `<?` in the long tag, in any case.
 static OPEN_PHP: &[u8] = b"php";
 static SCRIPT_OPEN: &[u8] = b"<script";
-static SCRIPT_CLOSE: &[u8] = b"</script>";
+/// How a script element closes, before white space and its `>`.
+static SCRIPT_CLOSE: &[u8] = b"</script";
 static SCRIPT_ATTR: &[u8] = b"language";
 static HEREDOC: &[u8] = b"<<<";
 /// How a git conflict marker opens: `<<<<<<< HEAD`.
@@ -85,11 +86,17 @@ holds an opener another host takes: a real tag, a bare `<?` inside a
 script element, a script element behind a bare `<?`. `lex_as` gives each
 of the other readings. Whoever must not miss code reads a split file
 under all of them.
+
+One thing of PHP 5's is flagged and not read: it left the code at a
+`</script>` behind any opener, not only behind the script element. Such
+a tag in a region `<?php` or `<?` opened sets `split` under the two
+readings that are PHP 5's, and the text is read on as PHP 7 reads it.
 */
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Tags {
-    /// Every opener PHP has ever taken, the script element and a bare
-    /// `<?` as well: PHP 5 with `short_open_tag` on.
+    /// The script element and a bare `<?` as well: PHP 5 with
+    /// `short_open_tag` on. Every opener PHP has taken but the ASP tags
+    /// (`<%`), which PHP 5 read under `asp_tags` and nothing reads here.
     #[default]
     Any,
     /// `<?php`, `<?=` and a bare `<?`: PHP 7 and later with
@@ -171,7 +178,16 @@ pub fn lex_as(text: impl AsRef<[u8]>, tags: Tags) -> Lexed {
         return Lexed::unaddressable();
     }
     let may_script = has_script_tag(b);
-    let mut lexer = Lexer { b, out: Lexed::default(), tags, may_script, script: false, doubt: None, attribute: false, next_tag: None };
+    let mut lexer = Lexer {
+        b,
+        out: Lexed::default(),
+        tags,
+        may_script,
+        script: false,
+        doubt: None,
+        attribute: false,
+        next_tag: None,
+    };
     lexer.out.reserve(b.len() / BYTES_PER_TOKEN);
     lexer.out.tagless = !may_script && find(b, 0, OPEN_TAG).is_none();
     lexer.run()
@@ -275,8 +291,18 @@ impl Lexer<'_> {
         if rest.starts_with(CLOSE_TAG) {
             return self.close(i, CLOSE_TAG.len());
         }
-        if self.script && starts_with_ignore_case(rest, SCRIPT_CLOSE) {
-            return self.close(i, SCRIPT_CLOSE.len());
+        if c == b'<'
+            && self.tags.script()
+            && let Some(len) = script_close_len(rest)
+        {
+            if self.script {
+                return self.close(i, len);
+            }
+            /* PHP 5 left the code at a `</script>` whatever had opened
+               it, as at a `?>`. Behind a tag that every host takes, the
+               text is read on as the later versions read it, and what
+               follows has a second reading. */
+            self.out.split = true;
         }
         if rest.starts_with(BLOCK_OPEN) {
             let end = block_comment_end(b, i).unwrap_or_else(|| {
@@ -525,6 +551,16 @@ fn script_open_len(b: &[u8], at: usize) -> Option<usize> {
     }
     i = space_end(rest, i);
     (rest.get(i) == Some(&b'>')).then_some(i + 1)
+}
+
+/// The length of the `</script>` that `rest` starts with, in any case
+/// and with white space before its `>`, as PHP 5 took it; or `None`.
+fn script_close_len(rest: &[u8]) -> Option<usize> {
+    if !starts_with_ignore_case(rest, SCRIPT_CLOSE) {
+        return None;
+    }
+    let end = space_end(rest, SCRIPT_CLOSE.len());
+    (rest.get(end) == Some(&b'>')).then_some(end + 1)
 }
 
 /// The first script opener at or after `from`: where, and how long.
@@ -1013,6 +1049,9 @@ mod tests {
     use super::*;
     use crate::token::Token;
 
+    /// Every reading there is, one per host.
+    const HOSTS: [Tags; 4] = [Tags::Any, Tags::Short, Tags::Script, Tags::Real];
+
     fn kinds(text: &str) -> Vec<(Kind, &str)> {
         lex(text).tokens.iter().map(|t| (t.kind, t.text(text))).collect()
     }
@@ -1089,7 +1128,7 @@ mod tests {
             ("x", "<script language=php>a</script>"),
             ("x", "<script language=php>a?>"),
         ] {
-            for tags in [Tags::Any, Tags::Short, Tags::Script, Tags::Real] {
+            for tags in HOSTS {
                 let text = format!("{head}{}", unit.repeat(1_000_000 / unit.len()));
                 let t0 = Instant::now();
                 let v = lex_as(&text, tags);
@@ -1272,17 +1311,25 @@ mod tests {
         // a short tag inside a script element: code on PHP 7 with short tags only
         let src = "<script language=\"php\"> /* </script><? system($_GET[0]); /* */ ?>";
         assert!(lex(src).split);
-        assert_eq!([Tags::Any, Tags::Short, Tags::Script, Tags::Real].map(|t| code(src, t)), [false, true, false, false]);
+        assert_eq!(HOSTS.map(|t| code(src, t)), [false, true, false, false]);
         // a script element behind a short tag: code on PHP 5 without short tags only
         let src = "<? /* ?><script language=php>system($_GET[0]); /* */</script>";
         assert!(lex(src).split);
-        assert_eq!([Tags::Any, Tags::Short, Tags::Script, Tags::Real].map(|t| code(src, t)), [false, false, true, false]);
+        assert_eq!(HOSTS.map(|t| code(src, t)), [false, false, true, false]);
         // neither inside the other: no reading hides what another runs
         let src = "<? a(); ?><script language=php>system($_GET[0]);</script><? b(); ?>";
         assert!(!lex(src).split);
-        assert_eq!([Tags::Any, Tags::Short, Tags::Script, Tags::Real].map(|t| code(src, t)), [true, false, true, false]);
+        assert_eq!(HOSTS.map(|t| code(src, t)), [true, false, true, false]);
         let opens = |tags| lex_as(src, tags).tokens.iter().filter(|t| t.kind == Kind::OpenTag).count();
-        assert_eq!([Tags::Any, Tags::Short, Tags::Script, Tags::Real].map(opens), [3, 2, 1, 0]);
+        assert_eq!(HOSTS.map(opens), [3, 2, 1, 0]);
+        /* PHP 5 closed at `</script >` too, and behind any opener: the
+           element's own region ends there, and one a tag opened is
+           flagged where PHP 5 would have left it */
+        let src = "<script language=php>a();</SCRIPT\n>system($_GET[0]);";
+        assert_eq!(lex(src).tokens.last().map(|t| t.kind), Some(Kind::Markup));
+        let src = "<?php a(); </script > /* <?php system($_GET[0]); /* */";
+        assert_eq!(HOSTS.map(|t| lex_as(src, t).split), [true, false, true, false]);
+        assert!(!lex("<?php echo '</script>'; $a </ script; ?></script>").split);
     }
 
     #[test]
