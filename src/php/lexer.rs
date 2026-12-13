@@ -791,7 +791,9 @@ fn braces_end(b: &[u8], open: usize, nested: u32) -> Option<usize> {
                 i = find(b, i + BLOCK_OPEN.len(), BLOCK_CLOSE)? + BLOCK_CLOSE.len();
                 continue;
             }
-            b'#' | b'/' if b[i] == b'#' || b[i..].starts_with(LINE_COMMENT) => {
+            /* `#[` is an attribute here as it is in the text: one stands
+               before a closure passed as an argument */
+            b'#' | b'/' if b[i..].starts_with(LINE_COMMENT) || (b[i] == b'#' && !b[i..].starts_with(ATTRIBUTE)) => {
                 i = line_break(b, i);
                 continue;
             }
@@ -1406,6 +1408,10 @@ mod tests {
             assert!(call(src), "the call is code: {src}");
             assert!(!lex(src).unterminated, "{src}");
         }
+        /* an attribute is no comment in there either (PHP-9): read as
+           one, the closing brace and quote on its line are skipped */
+        let src = "<?php $s = \"{$f(#[A] fn() => 1)}\"; system($_GET[0]); /*\n} \" */";
+        assert!(call(src) && !lex(src).unterminated, "{src}");
         // a nowdoc interpolates nothing: its first label line ends it
         let src = "<?php $s = <<<'EOT'\n{$a[\nEOT\n; system($_GET[0]);";
         assert!(call(src));
