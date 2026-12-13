@@ -23,6 +23,18 @@ pub(crate) static LINE_COMMENT: &[u8] = b"//";
 /// file, and no part of what the file says.
 pub(crate) static BOM: &[u8] = b"\xef\xbb\xbf";
 
+/// [`is_ident_char`] of every byte: a name is read through it a byte at a
+/// time, and a lookup is cheaper there than the comparisons.
+static IS_IDENT: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut c = 0;
+    while c < 256 {
+        table[c] = is_ident_char(c as u8);
+        c += 1;
+    }
+    table
+};
+
 /// Where the first `needle` at or after `from` starts.
 pub(crate) fn find(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
     memmem::find(b.get(from..)?, needle).map(|at| from + at)
@@ -79,7 +91,7 @@ pub(crate) const fn is_ident_char(c: u8) -> bool {
 /// Where the run of name bytes from `from` on ends.
 pub(crate) fn ident_end(b: &[u8], from: usize) -> usize {
     let rest = b.get(from..).unwrap_or_default();
-    from + rest.iter().take_while(|&&c| is_ident_char(c)).count()
+    from + rest.iter().take_while(|&&c| IS_IDENT[c as usize]).count()
 }
 
 /// Whether `b` starts with `prefix`, letters in either case.
