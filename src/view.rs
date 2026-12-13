@@ -190,7 +190,7 @@ impl Lexed {
             literal: Vec::new(),
             cuts: Vec::new(),
         };
-        let mut open: Option<usize> = self.tagless.then_some(0);
+        let mut open: Option<usize> = None;
         let mut prev_wordy = false;
         // the last token kept is a `/`, with nothing kept behind it yet
         let mut prev_slash = false;
@@ -232,6 +232,8 @@ impl Lexed {
                         view.code.push((o, at + t.len()));
                     }
                 }
+                // where no tag is needed, what follows dead text is run again
+                _ if self.tagless && open.is_none() => open = Some(at),
                 _ => {}
             }
             let Some(kept) = text.part(t.range()) else { continue };
@@ -306,6 +308,18 @@ mod tests {
         }
         assert_eq!(view.to_raw(view.text.len()), text.find("tail").unwrap());
         assert_eq!(view.cuts.len(), 3, "one entry per comment removed");
+    }
+
+    /// Live text behind dead text is code again, in the view as in
+    /// [`Lexed::code_regions`].
+    #[test]
+    fn what_follows_dead_text_is_run_again() {
+        use Kind as K;
+        let (text, tokens) = lexed(&[(K::Ident, "a"), (K::Dead, " __END__\n"), (K::Heredoc, "body\n"), (K::Dead, "tail")]);
+        let view = tokens.code_view(&text);
+        assert_eq!(view.text, "abody\n");
+        assert_eq!(view.code, [(0, 1), (1, 6)]);
+        assert_eq!(tokens.code_regions(), [(0, 1), (10, 15)]);
     }
 
     #[test]

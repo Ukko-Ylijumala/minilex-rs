@@ -268,11 +268,13 @@ impl Lexed {
     /**
     The byte ranges that are run: from each opening tag to its closing
     tag, to the text that is never read ([`Kind::Dead`]), or to the end.
-    The whole text, less a dead tail, where it needs no tag.
+    The whole text, less what is dead, where it needs no tag: there a
+    region opens again behind dead text that live text follows, as the
+    body of a Perl heredoc named on the line of its `__END__` does.
     */
     pub fn code_regions(&self) -> Vec<Span> {
         let mut out: Vec<Span> = Vec::new();
-        let mut open: Option<usize> = self.tagless.then_some(0);
+        let mut open: Option<usize> = None;
         for t in &self.tokens {
             match t.kind {
                 Kind::OpenTag if open.is_none() => open = Some(t.start as usize),
@@ -289,6 +291,7 @@ impl Lexed {
                         out.push((o, t.start as usize));
                     }
                 }
+                _ if self.tagless && open.is_none() => open = Some(t.start as usize),
                 _ => {}
             }
         }
@@ -435,6 +438,15 @@ mod tests {
         // without a tag the whole text is code
         let tagless = Lexed { tokens: vec![token(Kind::Ident, 0, 4)], tagless: true, ..Lexed::default() };
         assert_eq!(tagless.code_regions(), [(0, 4)]);
+        // and what follows dead text there is run again
+        let reopened = Lexed {
+            tokens: vec![token(Kind::Ident, 0, 4), token(Kind::Dead, 4, 6), token(Kind::Heredoc, 6, 9), token(Kind::Dead, 9, 12)],
+            tagless: true,
+            ..Lexed::default()
+        };
+        assert_eq!(reopened.code_regions(), [(0, 4), (6, 9)]);
+        let dead = Lexed { tokens: vec![token(Kind::Dead, 0, 4)], tagless: true, ..Lexed::default() };
+        assert!(dead.code_regions().is_empty());
         let huge = Lexed::unaddressable();
         assert!(huge.unknown == 1 && huge.unterminated && huge.code_regions().is_empty());
         assert!(Lexed::too_long(u32::MAX as usize + 1) && !Lexed::too_long(u32::MAX as usize));
