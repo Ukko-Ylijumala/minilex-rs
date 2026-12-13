@@ -135,6 +135,11 @@ for the feature.
 - **What a module does to the text.** A source filter rewrites the
   file before perl reads it, and a keyword plugin reads a stretch of it
   by rules of its own. Neither can be seen from the text.
+- **UTF-16.** perl decodes a file that starts with a UTF-16 byte order
+  mark, or with two ASCII characters of two bytes each, before it reads
+  a line of it. The lexer reads bytes and does not: such a text is
+  lexed as it stands and [`Lexed::transcoded`](crate::Lexed::transcoded)
+  is set, for its tokens are not what perl runs.
 - **The encoding.** Every byte past ASCII is part of a name, with
   `use utf8` or without, so a character that is no letter is one too.
   As a quote's delimiter such a character is taken whole (`q «...«`),

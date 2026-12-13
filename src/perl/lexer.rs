@@ -85,6 +85,10 @@ const EVAL_FLAG: u8 = b'e';
 /// How deep substitutions inside each other's code are followed.
 const CODE_DEPTH: u32 = 8;
 
+/// The first bytes of the byte order marks: a text that starts with one
+/// and has no mark is not guessed to be UTF-16 from its NULs.
+const UTF16_NOT_FIRST: [u8; 3] = [0xff, 0xfe, 0xef];
+
 /// The most bytes a character takes in UTF-8.
 const CHAR_MAX: usize = 4;
 
@@ -257,6 +261,7 @@ pub fn lex(text: impl AsRef<[u8]>) -> Lexed {
         depth: 0,
     };
     lexer.out.reserve(b.len() / BYTES_PER_TOKEN);
+    lexer.out.transcoded = is_utf16(b);
     lexer.run()
 }
 
@@ -1876,6 +1881,22 @@ impl Line<'_> {
     }
 }
 
+/**
+Whether perl reads `b` as UTF-16 and decodes it before it lexes a line
+(`swallow_bom`): by a byte order mark, or by a first line of four bytes
+or more that starts with two ASCII characters of two bytes each. The
+tokens of such a text are of its bytes, not of what perl runs.
+*/
+fn is_utf16(b: &[u8]) -> bool {
+    let first_line = memchr(b'\n', b).map_or(b.len(), |at| at + 1);
+    match *b {
+        [0xff, 0xfe, ..] | [0xfe, 0xff, ..] => true,
+        [0, second, 0, fourth, ..] => first_line > 3 && second != 0 && fourth != 0,
+        [first, 0, third, 0, ..] => first_line > 3 && third != 0 && !UTF16_NOT_FIRST.contains(&first),
+        _ => false,
+    }
+}
+
 /// perl's white space: the five of ASCII and the vertical tab.
 const fn is_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
@@ -2912,6 +2933,32 @@ mod tests {
         assert_eq!(v.tokens[0], Token::new(K::Whitespace, 0, 3));
         assert_eq!(v.unknown, 0);
         assert_eq!(lex("1\u{c}\u{b}2").tokens[1].kind, K::Whitespace);
+    }
+
+    /// perl decodes UTF-16 before it reads a line; the tokens are of
+    /// the bytes, and the result says so. (PERL-11)
+    #[test]
+    fn utf16_is_flagged_and_not_read() {
+        let utf16 = |text: &str, le: bool| -> Vec<u8> {
+            text.encode_utf16().flat_map(|unit| if le { unit.to_le_bytes() } else { unit.to_be_bytes() }).collect()
+        };
+        // a first line that leaves no stray NUL: a comment to perl, `__END__` to the bytes
+        let mut raw = b"\xff\xfe#\x00\x0a\x20\x5f\x5f\x45\x4e\x44\x5f\x5f\x20\x0a\x00".to_vec();
+        raw.extend(utf16("print \"after\\n\";\n", true));
+        let v = lex(&raw);
+        assert!(v.transcoded);
+        assert_eq!(v.tokens.iter().map(|t| t.len()).sum::<usize>(), raw.len());
+        assert!(v.literal_spans().is_empty() && v.heredoc_spans().is_empty());
+        // with a mark of either order, and without one
+        for (mark, le) in [(&b"\xff\xfe"[..], true), (b"\xfe\xff", false), (b"", true), (b"", false)] {
+            let mut raw = mark.to_vec();
+            raw.extend(utf16("print 1;\n", le));
+            assert!(lex(&raw).transcoded, "{raw:?}");
+        }
+        for raw in [&b"print 1;\n"[..], b"\xef\xbb\xbfprint 1;", b"p\0\n\0", b"\0p\0", b"\0\0\0p", b"\xef\0p\0", b""] {
+            assert!(!lex(raw).transcoded, "{raw:?}");
+        }
+        assert!(lex(b"p\0r\0").transcoded);
     }
 
     #[test]
