@@ -17,6 +17,8 @@ the end of the text from every comment, from every return to markup or
 from every `{$` is quadratic in a large file that has thousands of them.
 */
 
+use memchr::memchr3;
+
 use crate::scan::{
     BLOCK_CLOSE, BLOCK_OPEN, LINE_COMMENT, block_comment_end, find, find_byte, ident_end,
     is_ident_char, is_ident_start, line_break, space_end, starts_with_ignore_case,
@@ -563,12 +565,21 @@ one comment from its first `//`) or at the `?>` that leaves the code. What
 ends it is not part of it.
 */
 fn line_comment_end(b: &[u8], from: usize) -> usize {
-    let line_end = line_break(b, from);
-    /* only the comment's own line can hold the `?>` that ends it early:
-       searching the rest of the text for one is quadratic in a file with
-       many comments and no closing tag, which is how most code is
-       written */
-    find(&b[..line_end], from, CLOSE_TAG).unwrap_or(line_end)
+    /* One search for whichever comes first. The line's end looked up
+       before the `?>` costs the rest of the line at every comment, and a
+       text of one line that closes each comment with a `?>` is read in
+       quadratic time; a `?>` looked for past the line's end is the same
+       in a file with many comments and no closing tag, which is how
+       most code is written. */
+    let mut at = from;
+    while let Some(found) = b.get(at..).and_then(|rest| memchr3(b'\n', b'\r', b'?', rest)) {
+        at += found;
+        if b[at] != b'?' || b.get(at + 1) == Some(&b'>') {
+            return at;
+        }
+        at += 1;
+    }
+    b.len()
 }
 
 /**
@@ -993,6 +1004,29 @@ mod tests {
         let v = lex(&text);
         assert!(!v.tokens.is_empty());
         assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    }
+
+    /**
+    Texts made to cost the rest of the text at every token: each is read
+    in one pass. At this size the quadratic reading of each took minutes
+    in a build like the tests', and the one pass a fraction of a second.
+    */
+    #[test]
+    fn hostile_input_is_linear() {
+        for (head, unit) in [
+            // a line comment closed by `?>`, all on one line (PHP-7)
+            ("", "<?php //?>"),
+            ("", "<?php #?>"),
+            ("<?php ", "// ? ? ?>\n<?php"),
+        ] {
+            for tags in [Tags::Any, Tags::Real] {
+                let text = format!("{head}{}", unit.repeat(1_000_000 / unit.len()));
+                let t0 = Instant::now();
+                let v = lex_as(&text, tags);
+                assert_eq!(v.tokens.last().map(|t| t.end as usize), Some(text.len()));
+                assert!(t0.elapsed() < Duration::from_secs(5), "{unit:?} {tags:?} took {:?}", t0.elapsed());
+            }
+        }
     }
 
     #[test]
