@@ -428,6 +428,14 @@ impl Lexer<'_> {
             } else if b[k..stop].starts_with(CLOSE_TAG) {
                 self.out.push(Kind::CloseTag, k, k + CLOSE_TAG.len());
                 k += CLOSE_TAG.len();
+            } else if b[k..stop].starts_with(BLOCK_OPEN) {
+                let end = block_comment_end(b, k).unwrap_or(stop);
+                self.out.push(Kind::BlockComment, k, end);
+                k = end;
+            } else if b[k..stop].starts_with(LINE_COMMENT) || b[k] == b'#' {
+                let end = line_comment_end(b, k);
+                self.out.push(Kind::LineComment, k, end);
+                k = end;
             } else {
                 self.out.push(Kind::Punct, k, k + 1);
                 k += 1;
@@ -606,25 +614,43 @@ fn line_comment_end(b: &[u8], from: usize) -> usize {
 
 /**
 The end of a `__halt_compiler` statement whose name ends at `from`: the
-call's `()`, then `;` or a closing tag, with white space anywhere
-between. PHP takes the halt only in that form (the bare name is a
-constant looked up), so anything else is `None` and the name stays a
-name.
+call's `()`, then `;` or a closing tag, with white space and comments
+anywhere between, as between any tokens. PHP takes the halt only in that
+form (the bare name is a constant looked up), so anything else is `None`
+and the name stays a name.
 */
 fn halt_end(b: &[u8], from: usize) -> Option<usize> {
-    let open = space_end(b, from);
+    let open = blank_end(b, from);
     if b.get(open) != Some(&b'(') {
         return None;
     }
-    let close = space_end(b, open + 1);
+    let close = blank_end(b, open + 1);
     if b.get(close) != Some(&b')') {
         return None;
     }
-    let end = space_end(b, close + 1);
+    let end = blank_end(b, close + 1);
     match b.get(end) {
         Some(b';') => Some(end + 1),
         Some(b'?') if b.get(end + 1) == Some(&b'>') => Some(end + CLOSE_TAG.len()),
         _ => None,
+    }
+}
+
+/// Past the white space and the comments from `from` on: what may stand
+/// between two tokens. A block comment that never closes is not passed.
+fn blank_end(b: &[u8], from: usize) -> usize {
+    let mut at = from;
+    loop {
+        at = space_end(b, at);
+        let rest = &b[at..];
+        at = if rest.starts_with(BLOCK_OPEN) {
+            let Some(end) = block_comment_end(b, at) else { return at };
+            end
+        } else if rest.starts_with(LINE_COMMENT) || rest.starts_with(b"#") {
+            line_comment_end(b, at)
+        } else {
+            return at;
+        };
     }
 }
 
@@ -1265,6 +1291,18 @@ mod tests {
         assert!(!cv.text.contains("eval"), "{:?}", cv.text);
         assert_eq!(cv.code, vec![(0, cv.text.len())]);
         assert!(cv.text.ends_with("__HALT_COMPILER();") && cv.text.len() < src.len(), "{:?}", cv.text);
+        // comments may stand between the statement's tokens, as between any
+        for src in [
+            "<?php echo 1; __halt_compiler/**/(/*x*/)/**/; junk /* <?php echo 2;",
+            "<?php __halt_compiler() // c\n; junk /*",
+            "<?php __halt_compiler # c\n ( ) // ?> junk /*",
+        ] {
+            let t = check_partition(src);
+            let junk = src.find(" junk").unwrap();
+            assert_eq!(t.tokens.last().map(|k| (k.kind, k.start as usize)), Some((Kind::Dead, junk)), "{src:?}");
+            assert!(!t.unterminated, "{src:?}");
+        }
+        assert!(!lex("<?php __halt_compiler /* ( ) ;").tokens.iter().any(|k| k.kind == Kind::Dead));
         // the statement ends at its `;`: a `?>` after it is tail too
         let t = lex("<?php __HALT_COMPILER(); ?>\ndata");
         assert_eq!(t.code_regions(), vec![(0, "<?php __HALT_COMPILER();".len())]);
