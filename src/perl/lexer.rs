@@ -81,6 +81,9 @@ const PROTOTYPE: &[u8] = b"$@%&*;+\\[]_";
 const CONTROL_NAMES: &[u8] = b"[\\]^_?";
 /// What makes `$#` the last index of an array, beside a name.
 const ARRAY_LENGTH: &[u8] = b"{$:+-@";
+/// What a field of a format's picture starts with: a line that has one
+/// has its arguments on the next.
+const FORMAT_FIELDS: &[u8] = b"@^";
 /// The flags of a transliteration; a pattern takes any letters.
 const TRANS_FLAGS: &[u8] = b"cdsr";
 /// The bytes that end the text where they stand as code: control-D and
@@ -297,6 +300,8 @@ struct Lexer<'a> {
     no_angle: (usize, usize),
     /// How many substitutions' code the walk is inside.
     depth: u32,
+    /// The walk is in the arguments of a format, where no other starts.
+    in_format: bool,
     /// The features the pragmas read so far have turned on.
     features: Features,
     /// The package the walk is in.
@@ -358,6 +363,7 @@ pub fn lex(text: impl AsRef<[u8]>) -> Lexed {
         no_quote: [(0, 0); 3],
         no_angle: (0, 0),
         depth: 0,
+        in_format: false,
         features: Features::default(),
         package: MAIN,
         scopes: Vec::new(),
@@ -387,14 +393,20 @@ impl<'a> Lexer<'a> {
             if at >= self.b.len() {
                 break;
             }
-            self.step += 1;
-            let my = self.my;
-            at = self.token(at);
-            // a declaration lasts one token past what it declares
-            if self.my == my && matches!(my, My::Declaring | My::Declared) {
-                self.my = My::No;
-            }
+            at = self.next(at);
         }
+    }
+
+    /// The token at `at`, counted as one; where the next one starts.
+    fn next(&mut self, at: usize) -> usize {
+        self.step += 1;
+        let my = self.my;
+        let end = self.token(at);
+        // a declaration lasts one token past what it declares
+        if self.my == my && matches!(my, My::Declaring | My::Declared) {
+            self.my = My::No;
+        }
+        end
     }
 
     /**
@@ -1172,7 +1184,7 @@ impl<'a> Lexer<'a> {
         if self.expect == Expect::State && line_start && next.is_ascii_alphabetic() {
             return self.pod(i);
         }
-        if self.expect == Expect::Block {
+        if self.expect == Expect::Block && !self.in_format {
             let rest = i + 1 + b[i + 1..].iter().take_while(|&&c| matches!(c, b' ' | b'\t' | b'\r')).count();
             if matches!(self.at(rest), b'\n' | b'#') {
                 return self.format(i);
@@ -1197,11 +1209,15 @@ impl<'a> Lexer<'a> {
         self.emit(Kind::BlockComment, i, end)
     }
 
-    /// A format from the `=` at `i` behind its name: the picture lines
-    /// and their arguments are one token, to the line that is a `.`.
+    /**
+    A format from the `=` at `i` behind its name, to the line that is a
+    `.` (`scan_formline`). Its picture lines are [`Kind::Heredoc`]
+    tokens; the line behind one that has a field in it (`@<<<`, `^*`)
+    holds the arguments, which are code and lexed as code, through the
+    line break that no brace or bracket of theirs is open at.
+    */
     fn format(&mut self, i: usize) -> usize {
         let b = self.b;
-        self.expect = Expect::State;
         self.emit(Kind::Punct, i, i + 1);
         // the rest of the line, and only it: a blank line belongs to the picture
         let line = newline(b, i);
@@ -1209,21 +1225,59 @@ impl<'a> Lexer<'a> {
         let blank = comment_end(b, i + 1).min(comment);
         self.emit(Kind::Whitespace, i + 1, blank);
         self.emit(Kind::LineComment, comment, comment_end(b, comment).max(comment));
+        self.expect = Expect::State;
         let Some(body) = (line < b.len()).then_some(line + 1) else { return b.len() };
-        let body = self.emit(Kind::Newline, blank.max(comment_end(b, comment)).min(line), body);
-        let mut from = body;
+        let mut from = self.emit(Kind::Newline, blank.max(comment_end(b, comment)).min(line), body);
+        self.in_format = true;
         let end = loop {
-            if from >= b.len() {
-                self.out.unterminated = true;
-                break b.len();
+            // picture lines, through the first that has a field or to the `.`
+            let picture = from;
+            let (end, arguments) = loop {
+                if from >= b.len() {
+                    self.out.unterminated = true;
+                    break (b.len(), false);
+                }
+                let line = newline(b, from);
+                if b[from] == b'.' && b[from + 1..line].iter().all(|&c| matches!(c, b' ' | b'\t' | b'\r')) {
+                    break (comment_end(b, from).max(from + 1), false);
+                }
+                let fields = b[from] != b'#' && b[from..line].iter().any(|c| FORMAT_FIELDS.contains(c));
+                from = (line + 1).min(b.len());
+                if fields {
+                    break (from, true);
+                }
+            };
+            from = self.emit(Kind::Heredoc, picture, end);
+            if !arguments {
+                break from;
             }
-            let line = newline(b, from);
-            if b[from] == b'.' && b[from + 1..line].iter().all(|&c| matches!(c, b' ' | b'\t' | b'\r')) {
-                break comment_end(b, from).max(from + 1);
-            }
-            from = (line + 1).min(b.len());
+            from = self.format_arguments(from);
         };
-        self.emit(Kind::Heredoc, body, end)
+        self.in_format = false;
+        self.expect = Expect::State;
+        end
+    }
+
+    /// The arguments of a format's picture line, from the start of
+    /// their line at `at`: code, to the first line break outside the
+    /// braces and brackets it opens.
+    fn format_arguments(&mut self, mut at: usize) -> usize {
+        let b = self.b;
+        let open = self.brackets.len();
+        let blanks = |from: usize| from + b[from..].iter().take_while(|&&c| is_space(c) && c != b'\n').count();
+        // braces first are a block that is the argument
+        self.expect = if self.at(blanks(at)) == b'{' { Expect::TermBlock } else { Expect::State };
+        while at < b.len() {
+            at = self.emit(Kind::Whitespace, at, blanks(at));
+            match self.at(at) {
+                b'\n' if self.brackets.len() <= open => return self.emit(Kind::Newline, at, at + 1),
+                b'\n' => at = self.emit(Kind::Newline, at, at + 1),
+                b'#' => at = self.emit(Kind::LineComment, at, self.comment_end(at)),
+                _ if at < b.len() => at = self.next(at),
+                _ => {}
+            }
+        }
+        at
     }
 
     /// `<`: a heredoc, a handle read or a glob where a term may start,
@@ -3029,7 +3083,8 @@ mod tests {
     }
 
     #[test]
-    fn a_format_is_one_token() {
+    fn a_format_is_its_pictures_and_their_arguments() {
+        // the arguments of a picture line are code (PERL-18)
         let src = "format STDOUT =\n@<<<< @>>>>\n$a, $b # x\n.\nprint 1;";
         assert_eq!(
             code(src),
@@ -3037,12 +3092,25 @@ mod tests {
                 (K::Ident, "format"),
                 (K::Ident, "STDOUT"),
                 (K::Punct, "="),
-                (K::Heredoc, "@<<<< @>>>>\n$a, $b # x\n."),
+                (K::Heredoc, "@<<<< @>>>>\n"),
+                (K::Variable, "$a"),
+                (K::Punct, ","),
+                (K::Variable, "$b"),
+                (K::LineComment, "# x"),
+                (K::Heredoc, "."),
                 (K::Ident, "print"),
                 (K::Number, "1"),
                 (K::Punct, ";"),
             ]
         );
+        let src = "format STDOUT =\n@<<<<<<<<<<<<<<<<\nsystem(\"echo x\")\n.\nwrite;\n";
+        assert_eq!(texts(src)[3..], ["@<<<<<<<<<<<<<<<<\n", "system", "(", "\"echo x\"", ")", ".", "write", ";"]);
+        // lines without a field are picture; arguments run on while a brace of theirs is open
+        let src = "format =\ntext\n# @ no field\n^<< @*\n{ $a,\n  f(/x/) }\nmore\n.\n1;";
+        assert_eq!(texts(src)[2..], ["text\n# @ no field\n^<< @*\n", "{", "$a", ",", "f", "(", "/x/", ")", "}", "more\n.", "1", ";"]);
+        // no format starts among the arguments of one
+        let nested = "format =\n@\n".repeat(3);
+        assert_eq!(of_kind(&nested, K::Heredoc), ["@\n", "@\n", "@\n"]);
         assert_eq!(code("format =\n.\n1")[2], (K::Heredoc, "."));
         // a comment may stand behind the `=`
         assert_eq!(texts("format X = # c\na\n.\n")[3..], ["# c", "a\n."]);

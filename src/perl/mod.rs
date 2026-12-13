@@ -49,8 +49,10 @@ comment is where perl has one and a string ends where perl ends it.
   ``<<`EOF` `` is a command, [`Kind::Backtick`](crate::Kind::Backtick).
   Behind a value `<<` shifts.
 - **Formats.** The picture lines of a `format NAME =`, through the
-  line that is a lone `.`, are one
-  [`Kind::Heredoc`](crate::Kind::Heredoc).
+  line that is a lone `.`, are [`Kind::Heredoc`](crate::Kind::Heredoc)
+  tokens. The line behind a picture line with a field in it (`@<<<`,
+  `^*`) holds that line's arguments, which perl runs at every `write`:
+  they are lexed as the code they are, between two picture tokens.
 - **The end of the program.** What follows `__END__` or `__DATA__` is
   [`Kind::Dead`](crate::Kind::Dead), and so is everything from a
   control-D or a control-Z that stands where code could.
