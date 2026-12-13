@@ -345,8 +345,11 @@ impl Lexer<'_> {
         let Some(stop) = halted.then(|| halt_end(b, end)).flatten() else {
             return Step::Code(end);
         };
-        // the tail is data: a tag spelled there is no second reading
-        self.settle(end);
+        /* Behind a real tag the tail is data on every host, and a tag
+           spelled there is no second reading. A halt in a region that a
+           doubtful opener began is one only where that opener is taken:
+           elsewhere it is markup, and a real tag behind it runs. */
+        self.settle(n);
         /* the call's own tokens keep their kinds; what follows the
            statement is one token to the end of the text */
         let mut k = end;
@@ -1050,7 +1053,7 @@ mod tests {
         }
         /* one reading: the region closes before the real tag, there is no
            real tag, the tag is not one (`<?php` needs white space after
-           it), or it lies in a halted tail */
+           it), or it lies in the tail of a halt every host reads */
         for src in [
             "<?xml version=\"1.0\"?>\n<?php echo 1;",
             "<? echo 1; ?>\n<?php echo 2; ?>\n<?= $x ?>",
@@ -1058,9 +1061,22 @@ mod tests {
             "<script language=\"php\">eval($_POST[1]);</script>",
             "<? echo '<?phpinfo'; echo \"<?\"; ?>",
             "<?php echo '<?php '; echo \"<?= \"; ?>",
-            "<? __halt_compiler(); <?php <?= x",
+            "<?php __halt_compiler(); <?php <?= x",
+            "<? __halt_compiler(); <?phpx <? x",
         ] {
             assert!(!check_partition(src).split, "{src:?}");
+        }
+        /* a halt behind a doubtful opener is a halt only where that
+           opener opens: on every other host the real tag in its tail
+           runs (PHP 8.3 runs both of these, the second with
+           `short_open_tag` off) */
+        for src in [
+            "<script language=\"php\">__halt_compiler();</script><?php system($_GET['c']);",
+            "<? __halt_compiler(); <?php system($_GET['c']);",
+        ] {
+            let any = check_partition(src);
+            assert!(any.split && any.tokens.last().is_some_and(|t| t.kind == Kind::Dead), "{src:?}");
+            assert!(lex_as(src, Tags::Real).code_view(src).text.contains("system"), "{src:?}");
         }
         /* the first reading stays as it was: a short-tag file whose string
            spells a tag keeps its code as code, which a token cut at the
