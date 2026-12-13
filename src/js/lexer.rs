@@ -33,7 +33,7 @@ use std::str::{self, FromStr};
 use memchr::memchr3;
 use strum::EnumString;
 
-use crate::scan::{BLOCK_OPEN, LINE_COMMENT, block_comment_end};
+use crate::scan::{BLOCK_OPEN, BOM, LINE_COMMENT, block_comment_end};
 use crate::token::{Kind, Lexed};
 
 /* ===== consts and statics ===== */
@@ -332,9 +332,16 @@ impl Lexer<'_> {
     fn run(mut self) -> Lexed {
         let end = self.b.len();
         let mut at = 0;
-        if self.b.starts_with(HASHBANG) {
-            at = line_end(self.b, 0);
-            self.out.push(Kind::LineComment, 0, at);
+        /* a byte order mark is the decoder's: an engine that is handed
+           text never sees it, and the `#!` behind it starts the text */
+        if self.b.starts_with(BOM) && self.b[BOM.len()..].starts_with(HASHBANG) {
+            at = BOM.len();
+            self.out.push(Kind::Whitespace, 0, at);
+        }
+        if self.b[at..].starts_with(HASHBANG) {
+            let end = line_end(self.b, at);
+            self.out.push(Kind::LineComment, at, end);
+            at = end;
         }
         while at < end {
             at = self.token(at);
@@ -1081,6 +1088,13 @@ mod tests {
         // the interpreter's line, on the first line only
         assert_eq!(code("#!/usr/bin/env node\nx")[0], (K::LineComment, "#!/usr/bin/env node"));
         assert_eq!(lex("x\n#!y").unknown, 1);
+        // a byte order mark before it is the decoder's, and the line still the interpreter's
+        let src = "\u{feff}#!/usr/bin/env node /*\nevil(); /* */\n";
+        let v = check_partition(src, Goal::Module);
+        assert_eq!((v.unknown, v.tokens[0].kind, v.tokens[1].kind), (0, K::Whitespace, K::LineComment));
+        assert_eq!(of_kind(src, K::BlockComment), ["/* */"]);
+        assert!(of_kind(src, K::Ident).contains(&"evil"));
+        assert_eq!(lex(" #!y").unknown, 1);
         assert_eq!(lex("a // c").comment_spans(), [(2, 6)]);
     }
 
