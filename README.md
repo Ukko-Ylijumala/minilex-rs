@@ -22,7 +22,9 @@ The frame is one for every language, and each language is a feature:
   every two tokens (`eval/**/(/**/$_POST`) hides them from any pattern
   that asks for one thing near another; the view is what such a pattern
   is also run over, and `CodeView::to_raw` places a hit in the file.
-  `Lexed::has_inline_comment` says whether a text needs one at all.
+  `Lexed::has_inline_comment` says whether a text needs one at all:
+  whether any comment stands between two pieces of code, on one line or
+  over several.
 - **The language of a file.** `Lang::of` by its name, `Lang::of_shebang`
   by the interpreter its first line asks for, `Lang::lex` to read it
   with the lexer built in for it.

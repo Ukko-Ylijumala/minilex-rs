@@ -339,28 +339,30 @@ impl Lexed {
     }
 
     /**
-    Whether a block comment sits between two code tokens on one line, with
-    or without spaces or further comments around it: `eval/**/(`,
-    `eval /* x */ (`, `a/**//**/b`.
+    Whether a comment sits between two code tokens with nothing but
+    space, line breaks and further comments around it: `eval/**/(`,
+    `eval /* x */ (`, and with the line broken `eval // x` before a `(`
+    on the next line.
 
-    That is the one placement a pattern over the text cannot see past (a
-    line comment runs to the end of its line, and what follows is on the
-    next, where `\s*` reaches), so it is the question to ask before paying
-    for a [`CodeView`](crate::CodeView): nearly every file has a comment,
-    few have one there.
+    That is the placement a pattern over the text cannot see past (no
+    `\s*` crosses a comment's own text, on one line or over several), so
+    it is the question to ask before paying for a
+    [`CodeView`](crate::CodeView). A file whose comments all stand before
+    its first code token, behind its last, or next to markup and tags
+    needs no view.
     */
     pub fn has_inline_comment(&self) -> bool {
-        /* One pass: a code token, then a run of spaces and block comments
-           holding at least one comment, then a code token. Anything else
-           (a line break, markup, a tag, a line comment) ends the run.
-           Walking out from each comment in both directions instead reads
-           a run of them once per comment in it. */
+        /* One pass: a code token, then a run of spaces, line breaks and
+           comments holding at least one comment, then a code token.
+           Anything else (markup, a tag, dead text) ends the run. Walking
+           out from each comment in both directions instead reads a run
+           of them once per comment in it. */
         let mut code_before = false;
         let mut comment = false;
         for t in &self.tokens {
             match t.kind {
-                Kind::BlockComment => comment |= code_before,
-                Kind::Whitespace => {}
+                Kind::BlockComment | Kind::LineComment => comment |= code_before,
+                Kind::Whitespace | Kind::Newline => {}
                 k if k.is_code() => {
                     if comment {
                         return true;
@@ -404,6 +406,28 @@ mod tests {
         assert_eq!(t.text("ab"), "");
         assert_eq!(t.text("aéé"), "");
         assert_eq!(t.of(b"ab"), b"");
+    }
+
+    #[test]
+    fn a_comment_between_code_is_inline_on_any_line() {
+        use Kind as K;
+        let of = |kinds: &[Kind]| {
+            let tokens = kinds.iter().zip(0..).map(|(&kind, at)| Token::new(kind, at, at + 1)).collect();
+            Lexed { tokens, ..Lexed::default() }.has_inline_comment()
+        };
+        assert!(of(&[K::Ident, K::BlockComment, K::Punct]));
+        assert!(of(&[K::Ident, K::Whitespace, K::BlockComment, K::BlockComment, K::Whitespace, K::Punct]));
+        // a line break on either side hides the two from a pattern as well
+        assert!(of(&[K::Ident, K::BlockComment, K::Newline, K::Punct]));
+        assert!(of(&[K::Ident, K::Newline, K::BlockComment, K::Punct]));
+        assert!(of(&[K::Ident, K::Whitespace, K::LineComment, K::Newline, K::Punct]));
+        assert!(of(&[K::Ident, K::Newline, K::LineComment, K::Newline, K::Punct]));
+        // before the first code, behind the last, and across a tag: nothing to hide
+        assert!(!of(&[K::LineComment, K::Newline, K::BlockComment, K::Ident, K::Punct]));
+        assert!(!of(&[K::Ident, K::Punct, K::Whitespace, K::LineComment, K::Newline]));
+        assert!(!of(&[K::Ident, K::BlockComment, K::CloseTag, K::Markup, K::OpenTag, K::Punct]));
+        assert!(!of(&[K::Ident, K::LineComment, K::Dead]));
+        assert!(!of(&[]));
     }
 
     #[test]

@@ -1110,22 +1110,29 @@ mod tests {
     /// a comment on its own line, not one at the end of a line, not a
     /// line comment, not one against markup.
     #[test]
-    fn inline_comment_trigger_fires_on_the_wedge_only() {
+    fn inline_comment_trigger_fires_between_code_only() {
         let yes = [
             "<?php eval/**/($x);",
             "<?php eval /* x */ ($x);",
             "<?php a/**//**/b;",
             "<?php $a = 1; /* mid */ $b = 2;",
             "<?php f(/* int */ $a);",
+            // a line break beside the comment hides as well as the comment does
+            "<?php eval/*x*/\n($_GET[1]);",
+            "<?php eval // x\n($_GET[1]);",
+            "<?php eval # x\n($_GET[1]);",
+            "<?php eval\n/*x*/($_GET[1]);",
+            "<?php eval($x); /* trailing */\n$b;",
+            "<?php eval($x); // c\n$b;",
         ];
         let no = [
             "<?php\n/* top */\neval($x);",
-            "<?php eval($x); /* trailing */\n$b;",
-            "<?php eval($x); // c\n$b;",
             "<?php /* first */ eval($x);",
             "<?php eval($x); /* last */",
+            "<?php eval($x); // last\n",
             "<a>/* markup */</a><?php $a;",
             "<?php $a; ?>/* markup */<?php $b;",
+            "<?php $a /* x */ ?><?php /* y */ $b;",
             "<?php\n  /* indented */\n  $b;",
         ];
         for t in yes {
@@ -1138,14 +1145,14 @@ mod tests {
 
     /**
     The gate reads a run of comments once: walking out from each comment
-    of a run of 100,000 takes seconds. What it answers is the wedge rule
-    above, across a run of comments and spaces as well.
+    of a run of 100,000 takes seconds. What it answers is the rule above,
+    across a run of comments, spaces and line breaks as well.
     */
     #[test]
     fn the_inline_comment_gate_reads_a_comment_run_once() {
         assert!(lex("<?php a /* x */ /**/ /* y */ b;").has_inline_comment());
-        assert!(!lex("<?php a /* x */\n/* y */ b;").has_inline_comment());
-        assert!(!lex("<?php a /* x */ // y\nb;").has_inline_comment());
+        assert!(lex("<?php a /* x */\n/* y */ b;").has_inline_comment());
+        assert!(lex("<?php a /* x */ // y\nb;").has_inline_comment());
         let src = format!("<?php {}\n$a;", "/**/".repeat(200_000));
         let v = lex(&src);
         let t0 = Instant::now();
