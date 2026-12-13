@@ -19,7 +19,7 @@ from every `{$` is quadratic in a large file that has thousands of them.
 
 use crate::scan::{
     BLOCK_CLOSE, BLOCK_OPEN, LINE_COMMENT, block_comment_end, find, find_byte, ident_end,
-    is_ident_char, is_ident_start, line_break, newline, space_end, starts_with_ignore_case,
+    is_ident_char, is_ident_start, line_break, space_end, starts_with_ignore_case,
     whitespace,
 };
 use crate::token::{Kind, Lexed};
@@ -566,14 +566,17 @@ fn heredoc_end(b: &[u8], at: usize, cut: &mut bool) -> Option<(usize, bool)> {
         }
         k += 1;
     }
-    if b.get(k) == Some(&b'\r') {
-        k += 1;
-    }
-    if b.get(k) != Some(&b'\n') {
-        return None;
-    }
+    /* the line ends as PHP's do, here and in the body: at `\n`, at `\r\n`
+       or at a bare `\r`. Taking `\n` alone, `<<<X\r` opens nothing and its
+       body is lexed as code, and a closing label behind a `\r` is missed,
+       so the string runs on over the code that follows it. */
+    k += match (b.get(k), b.get(k + 1)) {
+        (Some(b'\r'), Some(b'\n')) => 2,
+        (Some(b'\r' | b'\n'), _) => 1,
+        _ => return None,
+    };
     let nowdoc = quote == Some(b'\'');
-    let mut pos = k + 1;
+    let mut pos = k;
     /* Where the interpolation opened last ends. A heredoc's `{$...}` and
        `${...}` are code, and a line of that code is not the closing label
        whatever it spells: PHP reads `EOT` alone on a line inside one as a
@@ -582,7 +585,7 @@ fn heredoc_end(b: &[u8], at: usize, cut: &mut bool) -> Option<(usize, bool)> {
        the statements after the real label. */
     let mut inside = 0usize;
     while pos <= n {
-        let eol = newline(b, pos);
+        let eol = line_break(b, pos);
         if pos >= inside {
             let line = &b[pos..eol];
             let indent = line.iter().take_while(|&&c| c == b' ' || c == b'\t').count();
@@ -1364,6 +1367,29 @@ mod tests {
         // the real thing still lexes as one
         let h = lex("<?php $t = <<<TPL\n a\nTPL;\n");
         assert!(h.tokens.iter().any(|t| t.kind == Kind::Heredoc));
+    }
+
+    /**
+    A heredoc's lines end as PHP's do: at `\n`, `\r\n` or a bare `\r`,
+    behind the opening label and before the closing one. (PHP 8.3 runs
+    the `system` of each of these.)
+    */
+    #[test]
+    fn a_bare_carriage_return_ends_a_heredoc_line() {
+        // the opener: read as none, its body is code and the `/*` a comment
+        let src = "<?php\n$a = <<<X\r/*\nX;\nsystem($_GET[0]); /* */\n";
+        let v = check_partition(src);
+        assert!(kinds(src).contains(&(Kind::Heredoc, "<<<X\r/*\nX")), "{:?}", kinds(src));
+        assert!(v.code_view(src).text.contains("system") && !v.unterminated);
+        // the closing label: missed, the string runs on to the next one
+        let src = "<?php\n$a = <<<EOT\nx\rEOT;\nsystem($_GET[0]);\n$b = <<<EOT\ny\nEOT;\n";
+        let v = check_partition(src);
+        assert_eq!(v.heredoc_spans().len(), 2, "{:?}", kinds(src));
+        assert!(kinds(src).contains(&(Kind::Ident, "system")));
+        // a file of bare carriage returns throughout, a nowdoc, an indented label
+        let src = "<?php\r$a = <<<'X'\r  a\r  X;\rsystem($_GET[0]);\r";
+        assert!(kinds(src).contains(&(Kind::Nowdoc, "<<<'X'\r  a\r  X")), "{:?}", kinds(src));
+        assert!(kinds("<?php $a = <<<X\r\nX;").contains(&(Kind::Heredoc, "<<<X\r\nX")));
     }
 
     /// The opening tag is `<?php` in any case, before white space.

@@ -28,7 +28,7 @@ use std::borrow::Cow;
 use std::mem;
 use std::str;
 
-use memchr::{memchr, memrchr};
+use memchr::{memchr, memchr2, memrchr2};
 
 use crate::scan::{find, ident_end, is_ident_start};
 use crate::token::{Kind, Span};
@@ -242,11 +242,11 @@ no closing line: its last line is body, and nothing is removed.
 */
 pub fn heredoc_body(raw: &[u8]) -> Cow<'_, [u8]> {
     let empty = Cow::Borrowed(&raw[..0]);
-    let (Some(head_end), Some(last_nl)) = (memchr(b'\n', raw), memrchr(b'\n', raw)) else {
+    let (Some((head_end, head_break)), Some((last, last_break))) = (first_break(raw), last_break(raw)) else {
         return empty;
     };
-    let body_start = head_end + 1;
-    if last_nl < body_start {
+    let body_start = head_end + head_break;
+    if last < body_start {
         return empty;
     }
     /* The last line is the closing label only when it is the label and
@@ -254,37 +254,47 @@ pub fn heredoc_body(raw: &[u8]) -> Cow<'_, [u8]> {
        as the closer, the last line of a token that never closed would be
        dropped, and its leading spaces taken from every line above it. */
     let header = raw.get(HEREDOC.len()..head_end).unwrap_or_default();
-    let label = trim(trim(header, b" \t\r"), b"'\"");
-    let last_line = &raw[last_nl + 1..];
+    let label = trim(trim(header, b" \t"), b"'\"");
+    let last_line = &raw[last + last_break..];
     let indent = last_line.iter().take_while(|c| matches!(c, b' ' | b'\t')).count();
     if &last_line[indent..] != label {
-        let mut end = raw.len();
-        if raw.ends_with(b"\n") {
-            end -= 1;
-            if raw[..end].ends_with(b"\r") {
-                end -= 1;
-            }
-        }
+        // a line end the text stops on is not body
+        let end = if last_line.is_empty() { last } else { raw.len() };
         return Cow::Borrowed(&raw[body_start..end.max(body_start)]);
     }
-    // in a `\r\n` file the carriage return before the closing line is not body
-    let mut end = last_nl;
-    if end > body_start && raw[end - 1] == b'\r' {
-        end -= 1;
-    }
-    let body = &raw[body_start..end];
+    // the line end before the closing line is not body, whichever it is
+    let body = &raw[body_start..last];
     if indent == 0 {
         return Cow::Borrowed(body);
     }
     let mut out = Vec::with_capacity(body.len());
-    for (k, line) in body.split(|&c| c == b'\n').enumerate() {
-        if k > 0 {
-            out.push(b'\n');
+    let mut rest = body;
+    loop {
+        let (line_end, line_break) = first_break(rest).unwrap_or((rest.len(), 0));
+        let lead = rest[..line_end].iter().take(indent).take_while(|c| matches!(c, b' ' | b'\t')).count();
+        out.extend_from_slice(&rest[lead..line_end + line_break]);
+        if line_break == 0 {
+            break;
         }
-        let lead = line.iter().take(indent).take_while(|c| matches!(c, b' ' | b'\t')).count();
-        out.extend_from_slice(&line[lead..]);
+        rest = &rest[line_end + line_break..];
     }
     Cow::Owned(out)
+}
+
+/// Where the first line end of `b` is and how many bytes it takes: `\n`,
+/// a bare `\r`, or `\r\n` as one, which are PHP's three.
+fn first_break(b: &[u8]) -> Option<(usize, usize)> {
+    let at = memchr2(b'\n', b'\r', b)?;
+    Some((at, if b[at..].starts_with(b"\r\n") { 2 } else { 1 }))
+}
+
+/// The last line end of `b`, as [`first_break`] gives the first.
+fn last_break(b: &[u8]) -> Option<(usize, usize)> {
+    let at = memrchr2(b'\n', b'\r', b)?;
+    match at.checked_sub(1) {
+        Some(before) if b[before..].starts_with(b"\r\n") => Some((before, 2)),
+        _ => Some((at, 1)),
+    }
 }
 
 /// `b` without the bytes of `set` at either end.
@@ -525,6 +535,11 @@ mod tests {
         assert_eq!(body("<<<X\nX"), "");
         assert_eq!(body("<<<X"), "");
         assert_eq!(body(""), "");
+        // a bare carriage return is a line end to PHP's heredoc as well
+        assert_eq!(body("<<<X\rsystem\rX"), "system");
+        assert_eq!(body("<<<X\r  a\r   b\r\n  c\n  X"), "a\r b\r\nc");
+        assert_eq!(body("<<<X\r\nX"), "");
+        assert_eq!(body("<<<X\rsys\r"), "sys");
     }
 
     /// A heredoc that never closes keeps its last line: it is body, not
