@@ -352,11 +352,20 @@ assert!(!keeps_ascii(b"unicode-escape") && !keeps_ascii(b"no-such-codec"));
 */
 pub fn keeps_ascii(name: &[u8]) -> bool {
     let Some(name) = normalised(name) else { return false };
-    let built_in = BUILT_IN.iter().any(|known| {
-        name.strip_prefix(known).is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
-    });
     // an alias with a `.` in it is looked up with a `_` there as well
-    built_in || Transparent::from_str(&name).is_ok() || Transparent::from_str(&name.replace('.', "_")).is_ok()
+    is_built_in(&name) || Transparent::from_str(&name).is_ok() || Transparent::from_str(&name.replace('.', "_")).is_ok()
+}
+
+/// Whether the tokenizer reads a file that declares `name` without a
+/// codec: UTF-8 and Latin-1 by the spellings it knows itself.
+pub(crate) fn built_in(name: &[u8]) -> bool {
+    normalised(name).is_some_and(|name| is_built_in(&name))
+}
+
+fn is_built_in(normalised: &str) -> bool {
+    BUILT_IN.iter().any(|known| {
+        normalised.strip_prefix(known).is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+    })
 }
 
 /// `name` as Python's codec registry spells it before looking it up:

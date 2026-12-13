@@ -17,9 +17,9 @@ state, and is compared against it; where the two could differ, the
 choice here is CPython's and a test says which.
 */
 
-use memchr::{memchr, memchr2};
+use memchr::{memchr, memchr_iter, memchr2};
 
-use crate::py::coding::{coding, keeps_ascii};
+use crate::py::coding::{built_in, coding, keeps_ascii};
 use crate::scan::{BOM, ident_end, is_ident_start, line_break, whitespace};
 use crate::token::{Kind, Lexed};
 
@@ -110,8 +110,15 @@ pub fn lex(text: impl AsRef<[u8]>) -> Lexed {
     /* and Python decodes the file before it reads it: by a codec that
        does not keep ASCII in place, a quote or a line break here may be
        half a character there, and a comment's text a line of code */
-    let transcoded = nul || coding(b).is_some_and(|name| !keeps_ascii(name));
-    let mut lexer = Lexer { b, out: Lexed { tagless: true, transcoded, ..Lexed::default() }, strings: Vec::new() };
+    let codec = coding(b);
+    let transcoded = nul || codec.is_some_and(|name| !keeps_ascii(name));
+    /* Python 2 reads a file that declares a codec other than its two
+       own through that codec's lines, and a `\r` alone ends none of
+       them: what follows it on a comment's line is comment there, and
+       code to Python 3 and here */
+    let split = codec.is_some_and(|name| !built_in(name)) && lone_return(b);
+    let mut lexer =
+        Lexer { b, out: Lexed { tagless: true, transcoded, split, ..Lexed::default() }, strings: Vec::new() };
     lexer.out.reserve(b.len() / BYTES_PER_TOKEN);
     lexer.run()
 }
@@ -331,6 +338,11 @@ impl Lexer<'_> {
         self.out.push(Kind::Template, start, end);
         end
     }
+}
+
+/// Whether a `\r` stands in `b` with no `\n` behind it.
+fn lone_return(b: &[u8]) -> bool {
+    memchr_iter(b'\r', b).any(|at| b.get(at + 1) != Some(&b'\n'))
 }
 
 /* ===== strings ===== */
@@ -715,6 +727,25 @@ mod tests {
             "x = 1\n",
         ] {
             assert!(!lex(src).transcoded, "{src:?}");
+        }
+    }
+
+    /// A `\r` alone ends a line, but not to Python 2 behind a declared
+    /// codec that is not one of its own two.
+    #[test]
+    fn a_lone_return_behind_a_codec_is_read_two_ways() {
+        // 2.7 has the `'''` in the comment, and runs the call
+        let src = "# coding: cp1252\nx = 1 # c\r'''\nevil()\n# '''\n";
+        let v = check_partition(src);
+        assert!(v.split && !v.transcoded && !texts(src).contains(&"evil"));
+        assert!(lex("# coding: ascii\rx = 1\n").split);
+        for src in [
+            "# coding: cp1252\r\nx = 1 # c\r\n",
+            "# coding: utf-8\nx = 1 # c\r'''\n",
+            "# coding: latin-1\nx = 1 # c\r'''\n",
+            "x = 1 # c\r'''\n",
+        ] {
+            assert!(!lex(src).split, "{src:?}");
         }
     }
 

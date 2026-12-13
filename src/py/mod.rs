@@ -54,7 +54,10 @@ well, and no literal of such a text is vouched for.
 Python 2 source is lexed as the Python 3 it nearly is: `ur'...'` is a
 name and a string, `10L` a number and a name, and the backticks of a
 `repr` and `<>` are operators. Where its strings and comments are does
-not change.
+not change, but for one thing: behind a declared codec other than UTF-8
+and Latin-1, Python 2 ends no line at a `\r` alone, and what follows
+one on a comment's line is still comment there. A file with both sets
+[`Lexed::split`](crate::Lexed::split); the reading made is Python 3's.
 
 ## What a lexer cannot know
 
