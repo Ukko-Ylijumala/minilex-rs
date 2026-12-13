@@ -928,12 +928,24 @@ fn braces_end(b: &[u8], open: usize, nested: u32) -> Option<usize> {
 
 /* ===== numbers and operators ===== */
 
-/// Where the number at `from` ends: `0x..`, `0b..`, `0o..` or digits,
-/// with `_` separators, a fraction and an exponent.
+/**
+Where the number at `from` ends, by PHP's own patterns: `0x..`, `0b..`,
+`0o..` or digits, a fraction and an exponent. A `_` stands only between
+two digits, so `1__0` and `1_` end at the `1`, and `0x` with no digit is
+a `0` and a name. A point behind digits is the number's with or without
+digits behind it: `1.` and `1.e3` are one number each, and `1...2` is
+`1.`, `.` and `.2`.
+*/
 fn number_end(b: &[u8], from: usize) -> usize {
-    let n = b.len();
+    // digits of one sort, single `_` between them; `from` when there are none
     let digits = |from: usize, digit: fn(u8) -> bool| {
-        from + b[from..].iter().take_while(|&&d| digit(d) || d == b'_').count()
+        let mut end = from;
+        while b.get(end).is_some_and(|&d| digit(d))
+            || (end > from && b.get(end) == Some(&b'_') && b.get(end + 1).is_some_and(|&d| digit(d)))
+        {
+            end += 1;
+        }
+        end
     };
     if b[from] == b'0'
         && let Some(&radix) = b.get(from + 1)
@@ -946,20 +958,27 @@ fn number_end(b: &[u8], from: usize) -> usize {
             b'b' | b'B' => |d| matches!(d, b'0' | b'1'),
             _ => |d| matches!(d, b'0'..=b'7'),
         };
-        return digits(from + 2, digit);
+        let end = digits(from + 2, digit);
+        if end > from + 2 {
+            return end;
+        }
     }
     let decimal: fn(u8) -> bool = |d| d.is_ascii_digit();
     let mut end = digits(from, decimal);
-    if b.get(end) == Some(&b'.') && b.get(end + 1).is_some_and(u8::is_ascii_digit) {
-        end = digits(end + 1, decimal);
+    if b.get(end) == Some(&b'.') {
+        let fraction = digits(end + 1, decimal);
+        if fraction > end + 1 || end > from {
+            end = fraction;
+        }
     }
     if matches!(b.get(end), Some(b'e' | b'E')) {
         let mut k = end + 1;
         if matches!(b.get(k), Some(b'+' | b'-')) {
             k += 1;
         }
-        if k < n && b[k].is_ascii_digit() {
-            end = k + b[k..].iter().take_while(|d| d.is_ascii_digit()).count();
+        let exponent = digits(k, decimal);
+        if exponent > k {
+            end = exponent;
         }
     }
     end
@@ -1350,7 +1369,26 @@ mod tests {
         assert!(k.contains(&(K::Ident, "a")) && k.contains(&(K::Ident, "G")), "{k:?}");
         let k = kinds("<?php .5 + 1.e3 + 2e+ + 3E-2;");
         let nums: Vec<&str> = k.iter().filter(|(kind, _)| *kind == K::Number).map(|(_, s)| *s).collect();
-        assert_eq!(nums, [".5", "1", "2", "3E-2"], "{k:?}");
+        assert_eq!(nums, [".5", "1.e3", "2", "3E-2"], "{k:?}");
+        // as `token_get_all` cuts them: a point behind digits is the number's
+        for (src, want) in [
+            ("1.", &["1."][..]),
+            ("1..2", &["1.", ".2"]),
+            ("1...2", &["1.", ".2"]),
+            ("1.5.5", &["1.5", ".5"]),
+            ("1__0", &["1"]),
+            ("1_", &["1"]),
+            ("1_000.5_0e1_0", &["1_000.5_0e1_0"]),
+            ("0x", &["0"]),
+            ("0b2", &["0"]),
+            ("0x1_F", &["0x1_F"]),
+            ("0x1__F", &["0x1"]),
+        ] {
+            let text = format!("<?php {src}");
+            let k = kinds(&text);
+            let nums: Vec<&str> = k.iter().filter(|(kind, _)| *kind == K::Number).map(|(_, s)| *s).collect();
+            assert_eq!(nums, want, "{src}: {k:?}");
+        }
     }
 
     /// The comment edges, all in one place: `?>` ends a line comment, a
