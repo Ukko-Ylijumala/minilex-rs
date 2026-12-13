@@ -14,7 +14,9 @@ custom serializations (`C:`) are refused, not skipped: a value that was
 not read to its end has not been read.
 
 The input is untrusted. Nothing in it can make the reader panic, nest
-deeper than a fixed bound, or allocate more than the input is long.
+deeper than a fixed bound, or allocate for what it has not read: memory
+is taken for the values as they come, and a count the input declares
+reserves none.
 */
 
 use std::error::Error;
@@ -23,9 +25,6 @@ use std::str;
 
 /// How deep arrays and objects may nest.
 const MAX_DEPTH: usize = 256;
-/// The shortest an array's element can be (`i:0;N;`): bounds what a
-/// declared count may reserve.
-const MIN_ELEMENT_LEN: usize = 6;
 
 /// A PHP value, unserialized.
 #[derive(Debug, Clone, PartialEq)]
@@ -261,8 +260,11 @@ impl<'a> Reader<'a> {
     fn pairs<S: Shape>(&mut self, depth: usize) -> Result<Vec<(S, S)>, Malformed> {
         let count: usize = self.len_until(b':')?;
         self.expect(b'{')?;
-        let room: usize = (self.input.len() - self.at) / MIN_ELEMENT_LEN;
-        let mut pairs: Vec<(S, S)> = Vec::with_capacity(count.min(room));
+        /* nothing is reserved for the count: a pair of values is many
+           times the six bytes its shortest spelling takes, so room for
+           as many pairs as the rest of the input could spell is sixteen
+           times the input, at every level of the nesting again */
+        let mut pairs: Vec<(S, S)> = Vec::new();
         for _ in 0..count {
             // a key is an integer or a string, and nothing else
             if !matches!(self.input.get(self.at), Some(b'i' | b's')) {
@@ -425,6 +427,11 @@ mod tests {
         assert!(!is_serialized(&nested(MAX_DEPTH + 1)));
         assert!(unserialize(&nested(MAX_DEPTH + 1)).is_err());
         assert!(unserialize(b"a:4000000000:{}").is_err());
+        /* a count far past what follows, at every level: read in the
+           megabytes it is long, where room for the count at each level
+           came to gigabytes */
+        let greedy = [b"a:999999999:{i:0;".repeat(MAX_DEPTH - 1), b"a:999999999:{".to_vec(), vec![b'x'; 1 << 20]];
+        assert!(unserialize(&greedy.concat()).is_err());
         assert!(!is_serialized(b"a:18446744073709551615:{}"));
         assert!(!is_serialized(b"s:18446744073709551615:\"\";"));
         // a length that lands inside a character is bytes all the same
