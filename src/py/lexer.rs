@@ -255,8 +255,11 @@ impl Lexer<'_> {
     behind a nested field that has closed, `{{` opens another field up
     to 3.12.3, as it did before f-strings were tokenized at all; later
     versions read an escaped brace there. The field is the reading
-    made here, which takes for code what any interpreter runs, and
-    `split` says that there is another.
+    made here, and `split` says that there is another. Neither reading
+    shows all that runs: inside the field the string's own quote opens
+    a string, and to the later versions it closes the f-string, with
+    code behind it. So the place is a recovery as well, and no literal
+    of the text is vouched for.
     */
     fn piece(&mut self, start: usize, from: usize) -> usize {
         let b = self.b;
@@ -290,7 +293,10 @@ impl Lexer<'_> {
                 }
                 b'{' if s.fields == 0 && b.get(at + 1) == Some(&b'{') => at += 2,
                 b'{' => {
-                    self.out.split |= closed && b.get(at + 1) == Some(&b'{');
+                    if closed && b.get(at + 1) == Some(&b'{') {
+                        self.out.split = true;
+                        self.out.unterminated = true;
+                    }
                     s.fields += 1;
                     s.depth += 1;
                     at += 1;
@@ -621,8 +627,13 @@ mod tests {
         ] {
             assert_eq!(texts(src), want, "{src:?}");
             let v = check_partition(src);
-            assert!(v.split && !v.unterminated, "{src:?}");
+            assert!(v.split && v.unterminated, "{src:?}");
         }
+        /* 3.12.9 and 3.13 run the call; to the reading made it is inside
+           a string, which is why no literal is vouched for */
+        let src = "y = f\"{x:{w}{{}\"; evil() #\"}}\"";
+        let v = check_partition(src);
+        assert!(v.split && v.literal_spans().is_empty());
         // every Python reads these one way
         for src in ["f\"{x:a{{y}}}\"", "f\"{x:{w}}{{y}}\"", "f\"{x}{{y}}\"", "f\"{x:{{y}}}\"", "f\"{x:{w}{y}}\"", "'{x:{w}{{y}}}'"] {
             assert!(!lex(src).split, "{src:?}");

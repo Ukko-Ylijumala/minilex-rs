@@ -44,9 +44,12 @@ reading is the one made here.
 The exception is `{{` in a format specification behind a nested field
 that has closed (`f"{x:{w}{{y}}}"`). Python up to 3.12.3 opens another
 field there, and `y` is code; 3.12.9 and 3.13 read an escaped brace,
-and `y` is text. The lexer reads the field, so that what either
-interpreter runs is lexed as code, and sets
-[`Lexed::split`](crate::Lexed::split).
+and `y` is text. The lexer reads the field and sets
+[`Lexed::split`](crate::Lexed::split). Neither reading shows all that
+either interpreter runs: a quote inside that field opens a string to
+the one and closes the f-string to the other, with code behind it. So
+[`Lexed::unterminated`](crate::Lexed::unterminated) is set there as
+well, and no literal of such a text is vouched for.
 
 Python 2 source is lexed as the Python 3 it nearly is: `ur'...'` is a
 name and a string, `10L` a number and a name, and the backticks of a
