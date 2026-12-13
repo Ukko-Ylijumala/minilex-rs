@@ -19,7 +19,8 @@ PHP writes them; what those bytes are as text is the caller's to say.
 
 The escapes are a double-quoted string's: `\n \t \r \v \e \f \\ \$ \"`,
 one to three octal digits, `\x` and one or two hex digits, and
-`\u{...}` with any number of them. Anything else after a backslash keeps
+`\u{...}` with any number of them, a surrogate's half included (PHP
+writes its three bytes). Anything else after a backslash keeps
 its backslash, as in PHP. A heredoc differs in one escape, which
 [`heredoc_as_double`] accounts for.
 */
@@ -201,10 +202,19 @@ pub fn escape(inner: &[u8], at: usize, out: &mut Vec<u8>) -> usize {
             let digits = hex_run(inner, i + 1);
             let closed = inner.get(i + 1 + digits) == Some(&b'}');
             let point = closed.then(|| parse_hex(&inner[i + 1..i + 1 + digits])).flatten();
-            match point.and_then(char::from_u32) {
-                // PHP writes the code point as its UTF-8 bytes
-                Some(ch) => {
-                    out.extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes());
+            match point.filter(|&p| p <= u32::from(char::MAX)) {
+                Some(p) => {
+                    match char::from_u32(p) {
+                        // PHP writes the code point as its UTF-8 bytes
+                        Some(ch) => out.extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes()),
+                        /* by arithmetic, so half a surrogate pair gets
+                           the three bytes UTF-8 has no character for */
+                        None => out.extend_from_slice(&[
+                            0xe0 | (p >> 12) as u8,
+                            0x80 | (p >> 6 & 0x3f) as u8,
+                            0x80 | (p & 0x3f) as u8,
+                        ]),
+                    }
                     i += digits + 2;
                 }
                 None => out.extend_from_slice(b"\\u"),
@@ -515,10 +525,12 @@ mod tests {
     fn a_unicode_escape_is_hex_digits_between_braces() {
         assert_eq!(double(r"\u{0000041}").as_deref(), Some(&b"A"[..]));
         assert_eq!(double(r"\u{1F600}").as_deref(), Some("\u{1F600}".as_bytes()));
-        for none in [r"\u{+41}", r"\u{41 }", r"\u{}", r"\u{110000}", r"\u{d800}", r"\u41", r"\u{fffffffff}"] {
+        for none in [r"\u{+41}", r"\u{41 }", r"\u{}", r"\u{110000}", r"\u41", r"\u{fffffffff}"] {
             assert_eq!(double(none).as_deref(), Some(none.as_bytes()), "{none}");
         }
         assert_eq!(double(r"\u{}\u{42}").as_deref(), Some(&b"\\u{}B"[..]));
+        // a surrogate is an escape to PHP too, written as its three bytes
+        assert_eq!(double(r"\u{d800}\u{DFFF}").as_deref(), Some(&b"\xed\xa0\x80\xed\xbf\xbf"[..]));
         let long = "\\u{".repeat(300_000);
         let t0 = Instant::now();
         assert_eq!(double(&long).map(|v| v.len()), Some(3 * 300_000));
