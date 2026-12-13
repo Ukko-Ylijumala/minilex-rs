@@ -115,7 +115,9 @@ to lex: an unclosed string or comment runs to the end of the text
 (`unknown`), and the lexer goes on.
 
 The one text that is not partitioned is one longer than `u32::MAX` bytes:
-it gets a single [`Kind::Unknown`] token and no structure.
+it gets a single [`Kind::Unknown`] token and no structure, and counts as
+`unterminated`, so that its having no code region is not read as its
+having no code.
 */
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Lexed {
@@ -238,6 +240,7 @@ impl Lexed {
         Self {
             tokens: vec![Token::new(Kind::Unknown, 0, u32::MAX)],
             unknown: 1,
+            unterminated: true,
             ..Self::default()
         }
     }
@@ -422,7 +425,8 @@ mod tests {
         // without a tag the whole text is code
         let tagless = Lexed { tokens: vec![token(Kind::Ident, 0, 4)], tagless: true, ..Lexed::default() };
         assert_eq!(tagless.code_regions(), [(0, 4)]);
-        assert_eq!(Lexed::unaddressable().unknown, 1);
+        let huge = Lexed::unaddressable();
+        assert!(huge.unknown == 1 && huge.unterminated && huge.code_regions().is_empty());
         assert!(Lexed::too_long(u32::MAX as usize + 1) && !Lexed::too_long(u32::MAX as usize));
     }
 }
