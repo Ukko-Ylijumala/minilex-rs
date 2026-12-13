@@ -131,6 +131,13 @@ and [`Lexed::split`](crate::Lexed::split) is set:
   with the flag set all the same: what a module of that name does is
   not in the text.
 
+- **What follows a name the text does not explain.** See "What a name
+  is" below: a `/` or a `<` right behind a name that is neither a
+  keyword nor a sub the file declares, or right behind the block of
+  such a name (`lives_ok { ... } /x/`), is read as perl reads it for a
+  name it has not seen, and the flag says that a perl to which the
+  name is a sub reads it the other way.
+
 A pragma is believed where its list is plain words (`'say'`,
 `qw(say state)`, `':5.10'`). A list that is computed may name a
 feature and turn nothing on, so it turns nothing on for the lexer, and
@@ -144,16 +151,22 @@ for the feature.
 
 - **What a name is.** perl has compiled every `use` before it reads the
   next line, and knows which names are subroutines and what their
-  prototypes take. A lexer knows the ones the file itself declares, and
-  those are followed: after `sub ok { }`, `ok /x/` holds a pattern, and
-  after `sub pi() { }`, `pi / 2` a division. A name from elsewhere is
+  prototypes take. A lexer knows the ones the file itself declares, in
+  the package it declares them in, and those are followed: after
+  `sub ok { }`, `ok /x/` holds a pattern, and after `sub pi() { }` or
+  `use constant pi => 3`, `pi / 2` a division. A name from elsewhere is
   read the way perl reads a name it has not seen: as a string, with an
   operator behind it. A pattern behind such a name (`ok /^a/`, with
-  `ok` imported) is therefore read as a division and its text as code;
-  in the 9,785 Perl files of a Linux installation this was measured on,
-  no pattern stood there. The one guess made against perl's reading is a
-  heredoc behind such a name (`croak <<EOF`), which is no shift by a
-  string.
+  `ok` imported) is therefore read as a division and its text as code.
+  The one guess made against perl's reading is a heredoc behind such a
+  name (`croak <<EOF`), which is no shift by a string. Either way a
+  guess was made, and [`Lexed::split`](crate::Lexed::split) is set
+  wherever a `/` or a `<` stands right behind such a name or behind
+  the block that follows one: with the flag clear, no comment, string
+  or dead text of the result rests on what an unknown name is. In the
+  5,079 Perl files of a Linux installation that is 12 files. What a
+  file does to its own names behind perl's back (a glob assigned in a
+  `BEGIN`, a sub installed by a string) is not seen at all.
 - **What a module does to the text.** A source filter rewrites the
   file before perl reads it, and a keyword plugin reads a stretch of it
   by rules of its own. Neither can be seen from the text.

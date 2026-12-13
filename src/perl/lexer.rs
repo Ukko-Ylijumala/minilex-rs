@@ -53,6 +53,10 @@ static PACKAGE_SEP: &[u8] = b"::";
 /// letter follows.
 static POD_END: &[u8] = b"\n=cut";
 static CORE: &[u8] = b"CORE";
+/// The package a file starts in.
+static MAIN: &[u8] = b"main";
+/// The pragma that declares a name a constant: a sub that takes nothing.
+static CONSTANT: &[u8] = b"constant";
 static SUB: &[u8] = b"sub";
 static UNDERSCORE: &[u8] = b"_";
 static YADA: &[u8] = b"...";
@@ -217,6 +221,15 @@ struct Signature {
     nest: u32,
 }
 
+/// What a block changed, to be put back when it closes.
+#[derive(Debug, Clone, Copy)]
+struct Scope<'a> {
+    /// How many brackets are open inside the block.
+    depth: usize,
+    features: Features,
+    package: &'a [u8],
+}
+
 /// A quoting delimiter and what closes it.
 #[derive(Debug, Clone, Copy)]
 struct Delim<'a> {
@@ -250,8 +263,8 @@ struct Lexer<'a> {
     last_op: Operand,
     my: My,
     signature: Option<Signature>,
-    /// The subroutines declared so far.
-    subs: HashMap<&'a [u8], Proto>,
+    /// The subroutines declared so far, by their package and name.
+    subs: HashMap<(&'a [u8], &'a [u8]), Proto>,
     /// From the start of the line after one that named heredocs to the
     /// end of their bodies; unset once the walk is behind it.
     gap: Option<(usize, usize)>,
@@ -270,9 +283,17 @@ struct Lexer<'a> {
     depth: u32,
     /// The features the pragmas read so far have turned on.
     features: Features,
-    /// What was on before a pragma inside a block changed it, with how
-    /// many brackets were open there: a pragma ends with its block.
-    scopes: Vec<(usize, Features)>,
+    /// The package the walk is in.
+    package: &'a [u8],
+    /// What was on, and which package it was, before a pragma or a
+    /// `package` inside a block changed it: both end with their block.
+    scopes: Vec<Scope<'a>>,
+    /// The step whose token left the expectation to a guess: a name
+    /// perl would have to know, or the block behind one.
+    doubt: usize,
+    /// The blocks opened behind such a name, by how many brackets were
+    /// open with each.
+    guessed: Vec<usize>,
 }
 
 /* ===== the lexer ===== */
@@ -321,7 +342,10 @@ pub fn lex(text: impl AsRef<[u8]>) -> Lexed {
         no_angle: (0, 0),
         depth: 0,
         features: Features::default(),
+        package: MAIN,
         scopes: Vec::new(),
+        doubt: 0,
+        guessed: Vec::new(),
     };
     lexer.out.reserve(b.len() / BYTES_PER_TOKEN);
     lexer.out.transcoded = is_utf16(b);
@@ -367,7 +391,8 @@ impl<'a> Lexer<'a> {
         let expect = self.expect;
         let brackets = mem::take(&mut self.brackets);
         let (my, signature) = (self.my, self.signature.take());
-        let (features, scopes) = (self.features, mem::take(&mut self.scopes));
+        let (features, package) = (self.features, self.package);
+        let (scopes, guessed) = (mem::take(&mut self.scopes), mem::take(&mut self.guessed));
         self.b = &whole[..to];
         self.expect = Expect::State;
         self.my = My::No;
@@ -383,7 +408,9 @@ impl<'a> Lexer<'a> {
         self.my = my;
         self.signature = signature;
         self.features = features;
+        self.package = package;
         self.scopes = scopes;
+        self.guessed = guessed;
     }
 
     /// The byte at `i`, and a NUL past the end: the terminator perl's
@@ -533,22 +560,61 @@ impl<'a> Lexer<'a> {
     /// was open. The pragmas of a block end with it.
     fn close(&mut self) -> Option<Expect> {
         let restore = self.brackets.pop();
-        while let Some(&(depth, before)) = self.scopes.last()
-            && depth > self.brackets.len()
-        {
-            self.features = before;
+        let open = self.brackets.len();
+        while let Some(scope) = self.scopes.last().filter(|scope| scope.depth > open) {
+            (self.features, self.package) = (scope.features, scope.package);
             self.scopes.pop();
+        }
+        // behind a block that was guessed to be one, what follows is a guess too
+        while let Some(&depth) = self.guessed.last().filter(|depth| **depth > open) {
+            if depth == open + 1 {
+                self.doubt = self.step;
+            }
+            self.guessed.pop();
         }
         restore
     }
 
     /// The features that are on from here to the end of the block.
     fn set_features(&mut self, features: Features) {
-        let depth = self.brackets.len();
-        if features != self.features && depth > 0 && self.scopes.last().is_none_or(|scope| scope.0 != depth) {
-            self.scopes.push((depth, self.features));
+        if features != self.features {
+            self.scope(self.brackets.len());
+            self.features = features;
         }
-        self.features = features;
+    }
+
+    /// Remembers what is on and which package this is, to be put back
+    /// when the block with `depth` brackets open in it closes.
+    fn scope(&mut self, depth: usize) {
+        if depth > 0 && self.scopes.last().is_none_or(|scope| scope.depth != depth) {
+            self.scopes.push(Scope { depth, features: self.features, package: self.package });
+        }
+    }
+
+    /**
+    The package and the name a sub is known by: `Foo::bar` is `bar` of
+    `Foo` wherever it is written, and a name alone is of the package the
+    walk is in.
+    */
+    fn sub_key(&self, name: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+        match memmem::rfind(name, PACKAGE_SEP) {
+            Some(sep) => {
+                let package = &name[..sep];
+                let package = package.strip_prefix(PACKAGE_SEP).unwrap_or(package);
+                (if package.is_empty() { MAIN } else { package }, &name[sep + PACKAGE_SEP.len()..])
+            }
+            None => (self.package, name),
+        }
+    }
+
+    fn known(&self, name: &'a [u8]) -> Option<Proto> {
+        self.subs.get(&self.sub_key(name)).copied()
+    }
+
+    /// Whether what is expected here rests on a guess the token before
+    /// made.
+    fn doubted(&self) -> bool {
+        self.doubt != 0 && self.doubt == self.step - 1
     }
 
     /// Counts a bracket opened or closed in a signature's default.
@@ -921,7 +987,12 @@ impl<'a> Lexer<'a> {
             }
             Expect::AttrTerm | Expect::TermBlock => Expect::Operator,
             Expect::AttrBlock | Expect::Block => Expect::State,
-            Expect::BlockTerm => Expect::Term,
+            Expect::BlockTerm => {
+                if self.doubted() {
+                    self.guessed.push(self.brackets.len() + 1);
+                }
+                Expect::Term
+            }
             Expect::State | Expect::Ref | Expect::PostDeref => {
                 let restore = if after_lop { Expect::Term } else { Expect::Operator };
                 let s = self.peek(i + 1);
@@ -1140,6 +1211,7 @@ impl<'a> Lexer<'a> {
     /// `<`: a heredoc, a handle read or a glob where a term may start,
     /// else the operators (`yyl_leftpointy`).
     fn left_angle(&mut self, i: usize) -> usize {
+        self.out.split |= self.doubted();
         let (next, third) = (self.at(i + 1), self.at(i + 2));
         if self.expect != Expect::Operator {
             let read = if next == b'<' && third != b'>' { self.heredoc(i) } else { self.input(i) };
@@ -1270,6 +1342,8 @@ impl<'a> Lexer<'a> {
     /// `/`: a pattern where a term may start, else a division or the
     /// defined-or (`yyl_slash`).
     fn slash(&mut self, i: usize) -> usize {
+        // a pattern or a division by what a name is that perl knows and the text does not say
+        self.out.split |= self.doubted();
         let dor = self.at(i + 1) == b'/';
         match self.expect {
             Expect::Operator | Expect::TermOrDor if dor => {
@@ -1319,7 +1393,7 @@ impl<'a> Lexer<'a> {
             || self.starts(end, PACKAGE_SEP)
             || self.starts(after, FAT_COMMA)
             || (self.expect == Expect::State && self.at(after) == b':')
-            || self.subs.contains_key(&b[i..end]))
+            || self.known(&b[i..end]).is_some())
             && matches!(self.expect, Expect::Term | Expect::Ref | Expect::State | Expect::TermOrDor)
     }
 
@@ -1700,8 +1774,16 @@ impl<'a> Lexer<'a> {
                     end = self.emit(Kind::Number, s, version);
                 }
             }
-            if let Some(on) = pragma {
-                self.pragma(&b[name..named], end, on);
+            match pragma {
+                Some(on) => self.pragma(&b[name..named], end, on),
+                None => {
+                    /* `package Name;` holds to the end of the block it
+                       stands in, `package Name { ... }` for its own */
+                    let block = self.at(self.peek(end)) == b'{';
+                    self.scope(self.brackets.len() + usize::from(block));
+                    let package = &b[name..named];
+                    self.package = package.strip_prefix(PACKAGE_SEP).unwrap_or(package);
+                }
             }
         }
         self.expect = expect;
@@ -1720,6 +1802,9 @@ impl<'a> Lexer<'a> {
     the reading that takes no name for a keyword.
     */
     fn pragma(&mut self, module: &[u8], from: usize, on: bool) {
+        if on && module == CONSTANT {
+            return self.constant(from);
+        }
         let named = module == FEATURE || module == EXPERIMENTAL;
         if !(named || on) {
             return;
@@ -1756,6 +1841,18 @@ impl<'a> Lexer<'a> {
         self.set_features(features);
     }
 
+    /// `use constant NAME => ...`, its list starting at `from`: the name
+    /// is a sub that takes nothing, and an operator follows a call of it.
+    fn constant(&mut self, from: usize) {
+        let b = self.b;
+        let s = self.peek(from);
+        let end = ident_end(b, s);
+        let after = self.peek(end);
+        if is_ident_start(self.at(s)) && (self.starts(after, FAT_COMMA) || matches!(self.at(after), b',' | b';')) {
+            self.subs.insert(self.sub_key(&b[s..end]), Proto::Nullary);
+        }
+    }
+
     /**
     Behind `sub`, `method` or `format`: the name, and the prototype or
     the signature in parentheses (`yyl_sub`). A named sub is remembered
@@ -1787,7 +1884,7 @@ impl<'a> Lexer<'a> {
             (end, proto) = self.prototype(open, signature);
         }
         if let Some(name) = name {
-            self.subs.insert(name, proto);
+            self.subs.insert(self.sub_key(name), proto);
         }
         end
     }
@@ -1923,7 +2020,7 @@ impl<'a> Lexer<'a> {
             // a package's name, quoted by its colons
             return end;
         }
-        let known = self.subs.get(word).copied();
+        let known = self.known(word);
         let before = self.step - 1;
         let s = self.peek(end);
         let c = self.at(s);
@@ -1951,6 +2048,7 @@ impl<'a> Lexer<'a> {
         }
         if (c == b'$' || c == b'{') && known.is_none() {
             // `name $object ...` and `name { ... }`: a method called the old way, or a sub taking a block
+            self.doubt = self.step;
             self.last_lop = self.step;
             self.last_op = Operand::Method;
             self.expect = Expect::BlockTerm;
@@ -1969,7 +2067,10 @@ impl<'a> Lexer<'a> {
                     _ => Expect::Term,
                 };
             }
-            None => self.expect = self.behind_unknown(end, s),
+            None => {
+                self.doubt = self.step;
+                self.expect = self.behind_unknown(end, s);
+            }
         }
         end
     }
@@ -2021,7 +2122,7 @@ impl<'a> Lexer<'a> {
             return None;
         }
         if !(class.len() > PACKAGE_SEP.len() && class.ends_with(PACKAGE_SEP))
-            && (known.is_some() || self.subs.contains_key(class) || self.starts(self.peek(class_end), FAT_COMMA))
+            && (known.is_some() || self.known(class).is_some() || self.starts(self.peek(class_end), FAT_COMMA))
         {
             return None;
         }
@@ -3205,6 +3306,40 @@ mod tests {
         assert_eq!(v.tokens[0], Token::new(K::Whitespace, 0, 3));
         assert_eq!(v.unknown, 0);
         assert_eq!(lex("1\u{c}\u{b}2").tokens[1].kind, K::Whitespace);
+    }
+
+    /// What follows a name perl would have to know is a guess, and the
+    /// result says where one was made. (PERL-4)
+    #[test]
+    fn a_guess_behind_an_unknown_name_is_flagged() {
+        let split = |src: &str| check_partition(src).split;
+        // a name from elsewhere before a `/` or a `<`: perl's reading of a name it has not seen
+        assert!(split("BEGIN { *ok = sub { 1 } }\nok /#/; print 1;\n"));
+        assert!(split("use constant { A => 1, B => 2 };\nmy $x = A <<B;\nprint 1;\nB\n"));
+        assert!(split("croak <<EOF;\nit's\nEOF\n") && split("ok < 1") && split("ok // 1"));
+        // and behind the block of such a name
+        assert!(split("lives_ok { 1 } /2/; print 1; #/"));
+        assert!(!split("lives_ok { f(sub { 1 }) } 'name'; 1 / 2;"));
+        // nothing is guessed where the name is the file's own, a keyword's, or reads one way
+        for src in [
+            "sub k { } k /2/;",
+            "sub n() { 1 } n / 2;",
+            "use constant PI => 3; my $x = PI / 2; my $y = PI <<1;",
+            "use constant DEBUG => 0, 1; DEBUG / 1",
+            "foo(1) / 2; Foo->bar / 2; $x / 2; foo => / 2 /;",
+            "print STDERR <<EOF;\na\nEOF\n",
+            "foo $x, 1; foo 1 / 2; bar; baz + 1 / 2",
+            "try { 1 } catch { 2 }; 1 / 2;",
+        ] {
+            assert!(!split(src), "{src}");
+        }
+        // a sub is known in its package, and by its full name anywhere
+        let src = "package A; sub f { 1 }\npackage B;\nmy $x = f /2; print 1; #/;\n";
+        assert!(split(src));
+        assert_eq!(of_kind(src, K::Regex), [""; 0]);
+        assert_eq!(of_kind("package A; sub f { 1 } package B; A::f /2/; ::f /2/;", K::Regex), ["/2/"]);
+        assert_eq!(of_kind("package A { sub f { 1 } f /1/; } f /2/; package A; f /3/;", K::Regex), ["/1/", "/3/"]);
+        assert_eq!(of_kind("sub A::f { 1 } { package A; f /1/; } f /2/; sub ::g { } g /3/;", K::Regex), ["/1/", "/3/"]);
     }
 
     /// Without signatures the parentheses behind a sub's name are one
